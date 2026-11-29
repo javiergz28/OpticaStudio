@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P02-C3-R3 aprobado físicamente. CP-P03-A implementado, 127/127 pruebas verificadas en la Mac e instalado en ARM64; pendiente aceptación física de múltiples fuentes, recorte y transiciones. CP-P03-B no iniciado.
+> **Estado actual:** CP-P02-C3-R3 y CP-P03-A aprobados físicamente. CP-P03-A validado en macOS ARM64 (127/127), respaldo rotado; siguiente CP-P03-B, pendiente implementación.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -867,3 +867,11 @@ Aprobada expresamente por el usuario y aplicada al proyecto. Las reglas operativ
 - Paquete nativo ARM64 firmado ad hoc y codesign verificado, sin notarización. Instalado y arrancado: app.asar SHA-256 25c0844e32da59a1db85b5d9acbc49b747c400415907b6925d5f0c441809a82a. R3 anterior conservada en Application Support/OpticaStudio-Backups/Aplicacion-anterior.app.
 - Perfil anterior conservado y Perfil-temporal creado antes de instalación; rotar a único Perfil-anterior tras confirmación de preferencias/galería y funcionamiento. No se tocaron datos activos. Compilaciones dist, dist-electron y release retiradas después de instalación; node_modules reutilizado en único DEV.
 - Pendiente aprobación física CP-P03-A (cámara + archivo o dos cámaras, overrides, transiciones, recorte R3, grabación, preferencias y galería). No iniciar B ni publicar release. main intacta.
+
+### Cierre físico CP-P03-A — 2026-11-29
+
+- Usuario aprobó expresamente las siete pruebas: recorte R3, cámara y vídeo, filtros independientes por fuente, transiciones, pantallas compartidas, grabación multicapa y persistencia de preferencias/galería. CP-P03-A cerrado.
+- Respaldo temporal anterior a A rotado a Perfil-anterior; respaldo más antiguo retirado reversiblemente a Papelera. Se conserva una app de rollback R3 fuera de /Applications. No se tocaron datos activos.
+- Base para B: commit 37f2e70, 127 pruebas y app ARM64 instalada con SHA-256 25c0844e32da59a1db85b5d9acbc49b747c400415907b6925d5f0c441809a82a.
+- Observación pendiente: exponer/verificar control explícito de procesamiento compartido versus independiente por capa en UI; API ya existente, no se afirma que el usuario probó dicho control. Resolver como ajuste acotado de integración en B sin rediseño.
+- Siguiente CP-P03-B: optimización GPU y presentación, equivalencia de blend modes y cachés; delimitar trabajo verificable sin iniciar C–E ni P04. Cada entrega incluirá checklist físico con rutas reales, instrucciones y resultado esperado.

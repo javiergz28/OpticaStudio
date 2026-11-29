@@ -19,3 +19,5 @@ Leer PROJECT-MASTER.md antes de trabajar. Si hay divergencia, detener la sincron
 ## Protección y aceptación
 - Conservar CP-P02-C3-R3 aprobado, pruebas existentes, diseño, permisos y recursos protegidos. Revisar cambios automáticos de AI Studio (lockfile, iconos, modo ejecutable del lanzador) antes de aceptar commits.
 - No instalar ni declarar aprobado código parcial. Ejecutar pruebas y comprobaciones locales; distinguir resultados técnicos de validación física del usuario.
+
+- Cada checkpoint instalado debe incluir un checklist de aceptación física con rutas de menú verificadas, pasos concretos y resultado esperado por prueba. Informar controles inexistentes o limitaciones; no inventar rutas.
