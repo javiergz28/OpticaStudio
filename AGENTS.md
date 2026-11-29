@@ -21,3 +21,5 @@ Leer PROJECT-MASTER.md antes de trabajar. Si hay divergencia, detener la sincron
 - No instalar ni declarar aprobado código parcial. Ejecutar pruebas y comprobaciones locales; distinguir resultados técnicos de validación física del usuario.
 
 - Cada checkpoint instalado debe incluir un checklist de aceptación física con rutas de menú verificadas, pasos concretos y resultado esperado por prueba. Informar controles inexistentes o limitaciones; no inventar rutas.
+
+- Verificar antes de limpiar instalaciones que no quede ningún proceso principal ni helper ejecutándose desde bundles antiguos (inspeccionar ruta real del ejecutable, no solamente el nombre o /Applications). Si hay sesión o grabación no confirmada, pedir cierre normal. Tras abrir, comprobar ruta /Applications/Optica Studio.app/Contents/MacOS/Optica Studio y hash del paquete vigente; nunca aprobar una prueba de usuario sobre una instancia anterior.

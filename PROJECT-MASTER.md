@@ -962,3 +962,10 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - Usuario solicitó eliminar la segunda instalación detectada en macOS. Eliminada la copia regenerable de CP-P03-A (Aplicacion-anterior.app, 292 MiB de tamaño aparente) en Application Support. Se verificó SHA-256 de B instalada y firma antes de retirar A.
 - En adelante no conservar bundles .app de rollback fuera de /Applications; recuperación de versiones mediante Git (A: c0a3dea) y compilación en el único DEV. Se mantiene respaldo de datos del perfil, con rotación tras aceptación física de B.
 - No se modificó el perfil activo ni se vació Papelera. CP-P03-B sigue pendiente de aprobación física.
+
+### Incidencia de validación física CP-P03-B — 2026-11-29
+
+- Usuario reportó error y zoom que no pudo restablecer. Diagnóstico: PID 88095 iniciado a las 12:12 desde Application Support/OpticaStudio-Backups/Aplicacion-anterior.app (A), con helpers vivos incluso después de eliminar el bundle anterior. B sigue instalada en /Applications con SHA-256 4faf42b367a3b005491e120c87787df0398557f39bc1a449a9e7eeeb88a7e839. No se puede atribuir la incidencia a B todavía.
+- No hay informe de crash reciente de Óptica Studio; logs macOS muestran incidencias XPC/TCC no concluyentes. Accesibilidad de System Events denegada, no se puede verificar grabación activa ni mensaje exacto. Solicitar cierre normal de instancia vieja y abrir desde /Applications, verificar PID/ruta antes de repetir prueba.
+- Separar zoom digital de cámara (visor, botón 1.0×) de zoom interno de capa (Estudio/Óptica, Centrar encuadre); si persiste, reproducir sobre B y corregir antes de C. No restablecer perfil completo ni modificar producción.
+- Se añadió a AGENTS.md la comprobación de ruta de proceso principal y helpers antes y después de cada sustitución. B pendiente de aceptación física.
