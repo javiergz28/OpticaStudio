@@ -975,3 +975,8 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - AI Studio recibió por pull la base dev de598e8 y confirmó sincronización; fuente funcional idéntica a 25112f1 (B con corrección de alfa). Recompilado en el único DEV, 131/131 pruebas, lint, desktop:build y C3 ELECTRON PASS. Paquete ARM64 firmado ad hoc verificado, SHA-256 4faf42b367a3b005491e120c87787df0398557f39bc1a449a9e7eeeb88a7e839, idéntico al paquete B corregido.
 - No había procesos anteriores antes de instalar. Sustitución transaccional y arranque explícito desde /Applications/Optica Studio.app; se verificó ruta de proceso principal y auxiliares, sin procesos de versiones anteriores. Eliminados bundle sustituido y directorios regenerables dist/dist-electron/release. Una sola app encontrada en Aplicaciones, Application Support de respaldos, Aplicaciones del usuario y Descargas. Papelera no accesible desde DC, no se certifica su contenido ni se vacía.
 - Perfil, galería y respaldos de datos conservados. El error/zoom aún requiere reproducción en B correcta; no se afirma reparación de una incidencia no reproducida. CP-P03-B pendiente de aprobación física.
+
+### Confirmación de recuperación CP-P03-B
+
+- El usuario confirmó expresamente las tres pruebas de la reinstalación: restablecimiento del zoom digital, centrado del encuadre de capa y estabilidad al alternar Estudio/Filtros/Galería. La incidencia reportada no se reprodujo en estas pruebas de B reinstalada; no se atribuye una causa de código no demostrada.
+- CP-P03-B conserva su validación técnica ARM64 (131/131 y C3 ELECTRON PASS). La aceptación física completa de las siete pruebas de B sigue pendiente de confirmación explícita; no iniciar C ni rotar el respaldo temporal del perfil hasta obtenerla.
