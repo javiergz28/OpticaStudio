@@ -956,3 +956,9 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - Reejecutado arnés Electron completo: PASS, equivalencia de normal/screen/multiply/overlay, alfa parcial, fondo opaco, muestras de borde y fade. Diferencia máxima observada en muestras 1/255 por canal. Recorte R3 y recuperación CPU correctos; máscara 960x540, tiempos controlados 12,3–19,6 ms, no FPS reales. Repetidos 131/131 tests, lint y desktop:build tras corrección.
 - Paquete ARM64 firmado ad hoc, sin notarización; codesign verificado. Instalado y abierto SHA-256 4faf42b367a3b005491e120c87787df0398557f39bc1a449a9e7eeeb88a7e839. A anterior como rollback único; R3 rollback trasladado reversiblemente a Papelera. Perfil-temporal conservado hasta aprobar preferencias y galería. Un DEV, una app instalada, compilaciones dist/dist-electron/release limpiadas.
 - Pendiente aceptación física B: presentación directa, congelación/cine, histograma/cuentagotas/focus peaking, selector fuente/capa, recorte, escenas, capturas, grabación y persistencia. Blend modes comprobados técnicamente; no hay selector visual de blendMode, queda por definir. CP-P03-C no iniciado.
+
+### Corrección de política de instalación única — 2026-11-29
+
+- Usuario solicitó eliminar la segunda instalación detectada en macOS. Eliminada la copia regenerable de CP-P03-A (Aplicacion-anterior.app, 292 MiB de tamaño aparente) en Application Support. Se verificó SHA-256 de B instalada y firma antes de retirar A.
+- En adelante no conservar bundles .app de rollback fuera de /Applications; recuperación de versiones mediante Git (A: c0a3dea) y compilación en el único DEV. Se mantiene respaldo de datos del perfil, con rotación tras aceptación física de B.
+- No se modificó el perfil activo ni se vació Papelera. CP-P03-B sigue pendiente de aprobación física.

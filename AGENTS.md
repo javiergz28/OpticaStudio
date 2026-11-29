@@ -12,7 +12,7 @@ Leer PROJECT-MASTER.md antes de trabajar. Si hay divergencia, detener la sincron
 ## Respaldo y limpieza obligatoria
 - Mantener un solo respaldo anterior del perfil en ~/Library/Application Support/OpticaStudio-Backups/Perfil-anterior. No generar respaldos acumulativos en Documentos ni subir perfiles a GitHub.
 - Antes de sustituir una instalación, comprobar que no hay grabación activa; crear respaldo temporal, verificarlo y conservar el anterior hasta validar el arranque. Rotar el respaldo al finalizar, de forma reversible.
-- Mantener como máximo una versión anterior de la aplicación para rollback; retirar duplicados obsoletos una vez comprobada la versión estable. No vaciar la Papelera sin autorización.
+- Mantener una sola aplicación .app en el equipo: no conservar bundles instalables anteriores como rollback en Application Support u otras carpetas. Verificar el nuevo paquete y conservar el anterior solo durante la sustitución transaccional; una vez comprobado el arranque, eliminar el bundle anterior regenerable. Recuperar versiones mediante Git y recompilar en el único DEV. No vaciar la Papelera sin autorización.
 - Reutilizar node_modules del DEV activo. Al cerrar cada checkpoint retirar compilaciones temporales, dependencias duplicadas, exportaciones y logs redundantes; preservar pruebas, evidencia útil y código no versionado hasta consolidarlo. No borrar archivos personales ni fuentes sin verificar su recuperación.
 - Registrar en PROJECT-MASTER.md archivos retirados, verificaciones, limitaciones, commit y siguiente checkpoint. No afirmar espacio físico recuperado a partir de tamaños aparentes APFS.
 
