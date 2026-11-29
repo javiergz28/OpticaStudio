@@ -969,3 +969,9 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - No hay informe de crash reciente de Óptica Studio; logs macOS muestran incidencias XPC/TCC no concluyentes. Accesibilidad de System Events denegada, no se puede verificar grabación activa ni mensaje exacto. Solicitar cierre normal de instancia vieja y abrir desde /Applications, verificar PID/ruta antes de repetir prueba.
 - Separar zoom digital de cámara (visor, botón 1.0×) de zoom interno de capa (Estudio/Óptica, Centrar encuadre); si persiste, reproducir sobre B y corregir antes de C. No restablecer perfil completo ni modificar producción.
 - Se añadió a AGENTS.md la comprobación de ruta de proceso principal y helpers antes y después de cada sustitución. B pendiente de aceptación física.
+
+### Reinstalación limpia CP-P03-B — 2026-11-29
+
+- AI Studio recibió por pull la base dev de598e8 y confirmó sincronización; fuente funcional idéntica a 25112f1 (B con corrección de alfa). Recompilado en el único DEV, 131/131 pruebas, lint, desktop:build y C3 ELECTRON PASS. Paquete ARM64 firmado ad hoc verificado, SHA-256 4faf42b367a3b005491e120c87787df0398557f39bc1a449a9e7eeeb88a7e839, idéntico al paquete B corregido.
+- No había procesos anteriores antes de instalar. Sustitución transaccional y arranque explícito desde /Applications/Optica Studio.app; se verificó ruta de proceso principal y auxiliares, sin procesos de versiones anteriores. Eliminados bundle sustituido y directorios regenerables dist/dist-electron/release. Una sola app encontrada en Aplicaciones, Application Support de respaldos, Aplicaciones del usuario y Descargas. Papelera no accesible desde DC, no se certifica su contenido ni se vacía.
+- Perfil, galería y respaldos de datos conservados. El error/zoom aún requiere reproducción en B correcta; no se afirma reparación de una incidencia no reproducida. CP-P03-B pendiente de aprobación física.
