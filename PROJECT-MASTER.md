@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** `CP-P02` cerrado y aprobado físicamente en `R3` (`119/119`). **`CP-P03-A` implementado y verificado en contenedor (`127/127` pruebas, `lint`, `build` y `build-electron.mjs` en verde); pendiente de validación física en macOS ARM64.** `CP-P03-B..E` no iniciados.
+> **Estado actual:** CP-P02-C3-R3 aprobado físicamente. CP-P03-A implementado, 127/127 pruebas verificadas en la Mac e instalado en ARM64; pendiente aceptación física de múltiples fuentes, recorte y transiciones. CP-P03-B no iniciado.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -847,3 +847,23 @@ Auditoría realizada directamente sobre los 9 módulos del motor audiovisual ant
   1. Dos cámaras físicas simultáneas (p. ej. FaceTime HD + Continuity Camera) o cámara + `video-file` con LUTs, estabilización y recorte transparente `'transparent'` independientes, sin contaminación de máscaras ni parpadeo de `SubjectMatte`.
   2. Escena `ai-tutorial-pip` (`Presentador Flotante` con recorte transparente y `overrideSourceProcessing: true`) + transición `fade` hacia `Cámara Principal` sin recorte (`overrideSourceProcessing: false`) usando la misma cámara física sin cortes ni recreación de pistas.
   3. Capa `window`/`screen` bajo el presentador recortado con pixelado 0 % por filtros de cámara ni halos alrededor del cabello/manos, manteniendo fluidez estable y memoria GPU acotada tras cambios repetidos de escena.
+
+### Política permanente de organización y conservación (2026-11-28)
+
+Aprobada expresamente por el usuario y aplicada al proyecto. Las reglas operativas están en AGENTS.md y son obligatorias para ambos asistentes.
+- Un único DEV activo: OpticaStudio-DEV-SHARED, rama dev; main permanece estable. Historial mediante Git.
+- Un único respaldo anterior del perfil en Application Support/OpticaStudio-Backups/Perfil-anterior; ninguna copia suelta en Documentos. Perfil activo y galería intactos. Una sola app instalada.
+- Limpiar temporales al cerrar cada checkpoint; no duplicar dependencias, compilaciones ni directorios de desarrollo. Preservar código no consolidado y evidencia relevante, no borrar datos personales ni vaciar Papelera.
+- Limpieza ejecutada: 6 directorios DEV históricos retirados; 5.326.072 KiB de dependencias y compilaciones regenerables eliminados de esas copias, fuentes históricas conservadas reversiblemente en Papelera. 7 ZIP/parches obsoletos y logs redundantes trasladados a Papelera. Tamaño contabilizado, no equivale necesariamente a espacio físico liberado en APFS.
+- R3 instalada intacta (SHA-256 ca9d2808f8d3fd48096f025d77c88cb9b7187ac202501429d279739eeb3ece0e).
+- CP-P03-A: Google AI Studio interrumpido por cuota después de editar subjectMatte.ts, webglEffects.ts, aiVision.ts y canvasProcessor.ts. Registro histórico: AI Studio completó posteriormente la implementación el 29/11; ver sección 15 y verificación local.
+
+
+### Validación e instalación local CP-P03-A — 2026-11-29
+
+- Implementación recuperada directamente de AI Studio por GitHub dev, commit 094c126; se resolvió el conflicto de PROJECT-MASTER conservando el informe técnico y restaurando la política permanente de organización. AGENTS.md conservado.
+- Lockfile ARM64 y permiso ejecutable del lanzador restaurados de 71d9fe6; Electron, iconos, workflows, package.json y modelos locales sin cambios de contenido respecto a la base.
+- Mac ARM64: 127/127 tests, lint, desktop:build y arnés Electron C3 correctos. Canvas2D/WebGL2 alfa premultiplicado, borde [146,180,214,255], ventana intacta, MediaPipe local y recuperación CPU. Refinamiento 960x540, pipeline de máscara 10,5–12,1 ms en patrón controlado (no FPS reales ni prueba física de múltiples cámaras).
+- Paquete nativo ARM64 firmado ad hoc y codesign verificado, sin notarización. Instalado y arrancado: app.asar SHA-256 25c0844e32da59a1db85b5d9acbc49b747c400415907b6925d5f0c441809a82a. R3 anterior conservada en Application Support/OpticaStudio-Backups/Aplicacion-anterior.app.
+- Perfil anterior conservado y Perfil-temporal creado antes de instalación; rotar a único Perfil-anterior tras confirmación de preferencias/galería y funcionamiento. No se tocaron datos activos. Compilaciones dist, dist-electron y release retiradas después de instalación; node_modules reutilizado en único DEV.
+- Pendiente aprobación física CP-P03-A (cámara + archivo o dos cámaras, overrides, transiciones, recorte R3, grabación, preferencias y galería). No iniciar B ni publicar release. main intacta.
