@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P02-C3-R3 y CP-P03-A aprobados físicamente. CP-P03-A validado en macOS ARM64 (127/127), respaldo rotado; siguiente CP-P03-B, pendiente implementación.
+> **Estado actual:** CP-P03-A aprobado físicamente. CP-P03-B implementado, corregido y validado técnicamente en macOS ARM64 (131/131 y arnés Electron); instalado, pendiente aceptación física. CP-P03-C no iniciado.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -947,3 +947,12 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
    - Ruta: Visor inferior **Foto**, pestaña **Cabina**, pestaña **Grabación** (`Iniciar grabación` breve de 5–10 s sobre escena compuesta con texto/degradado + cámara recortada) y revisión en **Galería**.
    - Resultado esperado: capturas, cabina y vídeo grabado coinciden exactamente con el visor principal y se guardan en **Galería** sin degradación de calidad ni desincronización perceptible.
 
+
+### Validación e instalación local CP-P03-B — 2026-11-29
+
+- Recuperado desde AI Studio por dev, commit b12e6c3. Lockfile y permiso ejecutable restaurados de c0a3dea. Electron, CI, modelos locales, iconos y AGENTS.md intactos.
+- Las 131 pruebas Node, lint y desktop:build pasaron. Primera ejecución de Electron real detectó diferencia multiply con fondo parcial: Canvas2D [24,29,31,255], WebGL2 [108,67,50,255]. No se instaló ese resultado.
+- Corrección local: Canvas2D conserva alfa de fondo en scratch reutilizado cuando existen mezclas no normales sobre fondo no opaco; aplana sobre negro al entregar ProgramCanvas opaco. Fade interpola los colores premultiplicados con pesos 1-t/t y suma, coherente con shader. No se alteran algoritmos R3 ni ruta rápida normal.
+- Reejecutado arnés Electron completo: PASS, equivalencia de normal/screen/multiply/overlay, alfa parcial, fondo opaco, muestras de borde y fade. Diferencia máxima observada en muestras 1/255 por canal. Recorte R3 y recuperación CPU correctos; máscara 960x540, tiempos controlados 12,3–19,6 ms, no FPS reales. Repetidos 131/131 tests, lint y desktop:build tras corrección.
+- Paquete ARM64 firmado ad hoc, sin notarización; codesign verificado. Instalado y abierto SHA-256 4faf42b367a3b005491e120c87787df0398557f39bc1a449a9e7eeeb88a7e839. A anterior como rollback único; R3 rollback trasladado reversiblemente a Papelera. Perfil-temporal conservado hasta aprobar preferencias y galería. Un DEV, una app instalada, compilaciones dist/dist-electron/release limpiadas.
+- Pendiente aceptación física B: presentación directa, congelación/cine, histograma/cuentagotas/focus peaking, selector fuente/capa, recorte, escenas, capturas, grabación y persistencia. Blend modes comprobados técnicamente; no hay selector visual de blendMode, queda por definir. CP-P03-C no iniciado.

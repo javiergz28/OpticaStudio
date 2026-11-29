@@ -2139,6 +2139,22 @@ export class Canvas2dCompositorBackend implements CompositorRenderBackend {
 
   renderScene(plan: SceneRenderPlan): void {
     if (!this.ctx) return;
+    // ProgramCanvas is opaque for recording, but blend operators must see the
+    // actual backdrop alpha, not black flattened before composition.
+    if (typeof document !== 'undefined' && parseCssColorRgba(plan.backgroundColor)[3] < 1 &&
+        plan.layers.some(layer => layer.blendMode !== 'normal')) {
+      this.ensureFadeScratchBuffers();
+      if (this.outgoingScratch && this.outgoingScratchCtx) {
+        this.drawPlanToCtx(this.outgoingScratchCtx, plan);
+        this.ctx.save();
+        this.ctx.globalAlpha = 1;
+        this.ctx.globalCompositeOperation = 'source-over';
+        this.ctx.clearRect(0, 0, this.width, this.height);
+        this.ctx.drawImage(this.outgoingScratch, 0, 0, this.width, this.height);
+        this.ctx.restore();
+        return;
+      }
+    }
     this.drawPlanToCtx(this.ctx, plan);
   }
 
@@ -2151,11 +2167,11 @@ export class Canvas2dCompositorBackend implements CompositorRenderBackend {
     const t = clamp(alphaIncoming, 0, 1);
 
     if (t <= 0) {
-      this.drawPlanToCtx(this.ctx, outgoingPlan);
+      this.renderScene(outgoingPlan);
       return;
     }
     if (t >= 1) {
-      this.drawPlanToCtx(this.ctx, incomingPlan);
+      this.renderScene(incomingPlan);
       return;
     }
 
@@ -2171,9 +2187,14 @@ export class Canvas2dCompositorBackend implements CompositorRenderBackend {
         this.drawPlanToCtx(this.incomingScratchCtx, incomingPlan);
 
         this.ctx.save();
+        // Interpolate premultiplied scene colors exactly as the GPU fade shader.
+        // The opaque output is black before adding the two weighted scenes.
         this.ctx.globalAlpha = 1;
         this.ctx.globalCompositeOperation = 'source-over';
+        this.ctx.clearRect(0, 0, this.width, this.height);
+        this.ctx.globalAlpha = 1 - t;
         this.ctx.drawImage(this.outgoingScratch, 0, 0, this.width, this.height);
+        this.ctx.globalCompositeOperation = 'lighter';
         this.ctx.globalAlpha = t;
         this.ctx.drawImage(this.incomingScratch, 0, 0, this.width, this.height);
         this.ctx.restore();
