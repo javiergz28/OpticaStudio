@@ -81,6 +81,7 @@ import type {
   RemoveSourceResult,
   StudioDiagnosticsSnapshot,
 } from '../engine/studioCoordinator';
+import { isEligibleForLayerProcessing } from '../engine/processingContext';
 import type {
   CameraAspectPreset,
   LayerMaskShape,
@@ -177,6 +178,11 @@ export interface StudioEnginePanelProps {
     }
   ) => void;
   onToggleLayerLock: (sceneId: string, layerId: string, locked: boolean) => void;
+  onSetLayerOverrideProcessing?: (
+    sceneId: string,
+    layerId: string,
+    enabled: boolean
+  ) => void;
   onReorderLayers?: (sceneId: string, orderedLayerIds: string[]) => void;
   onMoveLayerOrder?: (
     sceneId: string,
@@ -443,6 +449,9 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
       ) ?? null
     : null;
   const isCameraTarget = activeEditableSource?.kind === 'camera';
+  const isProcessableTarget = Boolean(
+    activeEditableSource && isEligibleForLayerProcessing(activeEditableSource.kind)
+  );
   const isDisplayTarget =
     activeEditableSource?.kind === 'window' || activeEditableSource?.kind === 'screen';
   const activeIntrinsicW = isCameraTarget
@@ -728,9 +737,50 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
                       </GlassButton>
                     )}
 
-                    {!isCameraTarget && (
+                    {isProcessableTarget && studioPanel?.onSetLayerOverrideProcessing && (
+                      <div className="pt-1 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-medium text-[var(--text-secondary)]">
+                            Procesamiento visual (filtros e IA)
+                          </span>
+                          <span className="text-[10px] font-mono text-[var(--text-tertiary)]">
+                            {activeEditableLayer.overrideSourceProcessing
+                              ? 'Por capa'
+                              : 'Compartido'}
+                          </span>
+                        </div>
+                        <GlassSegmentedControl<'source' | 'layer'>
+                          fullWidth
+                          size="xs"
+                          layoutGroupId={`layer-processing-scope-${activeEditableLayer.id}`}
+                          ariaLabel="Alcance de procesamiento de la capa"
+                          value={
+                            activeEditableLayer.overrideSourceProcessing ? 'layer' : 'source'
+                          }
+                          onChange={(nextScope) => {
+                            if (activeEditableLayer.locked) return;
+                            studioPanel.onSetLayerOverrideProcessing?.(
+                              activeStudioScene.id,
+                              activeEditableLayer.id,
+                              nextScope === 'layer'
+                            );
+                          }}
+                          options={[
+                            { id: 'source', label: 'Fuente (compartido)' },
+                            { id: 'layer', label: 'Capa (independiente)' },
+                          ]}
+                        />
+                        <p className="text-[10px] text-[var(--text-tertiary)] leading-snug">
+                          {activeEditableLayer.overrideSourceProcessing
+                            ? 'Filtros, color, enfoque, estabilización y recorte IA se guardan solo para esta capa sin alterar otras escenas.'
+                            : 'Filtros, color, enfoque, estabilización y recorte IA se comparten entre todas las escenas que usan esta fuente.'}
+                        </p>
+                      </div>
+                    )}
+
+                    {!isProcessableTarget && (
                       <p className="text-[10px] text-[var(--text-tertiary)] leading-snug">
-                        Editando «{activeEditableLayer.name}» con resolución original. Los filtros, enfoque e IA solo se aplican a la cámara física.
+                        Editando «{activeEditableLayer.name}» con resolución original. Los filtros, enfoque e IA solo se aplican a capas de cámara y archivo de video.
                       </p>
                     )}
                   </div>
@@ -2624,6 +2674,68 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
         {/* ======================== FILTERS & REAL-TIME EFFECTS TAB ======================== */}
         {activeTab === 'filters' && (
           <>
+            {studioPanel?.engineMode === 'studio' && activeStudioScene && (() => {
+              const visibleLayers = activeStudioScene.layers.filter((l) => l.visible);
+              const fallbackTargetLayer =
+                (isProcessableTarget ? activeEditableLayer : null) ??
+                visibleLayers.find((l) => {
+                  const s = projectSources.find((src) => src.id === l.sourceId);
+                  return s?.kind === 'camera';
+                }) ??
+                visibleLayers.find((l) => {
+                  const s = projectSources.find((src) => src.id === l.sourceId);
+                  return s ? isEligibleForLayerProcessing(s.kind) : false;
+                }) ??
+                null;
+              const fallbackTargetSource = fallbackTargetLayer
+                ? projectSources.find((s) => s.id === fallbackTargetLayer.sourceId) ?? null
+                : null;
+
+              if (!fallbackTargetLayer || !fallbackTargetSource) {
+                return (
+                  <div className="mt-3 rounded-xl px-3 py-2 bg-[var(--studio-surface-subtle)] border border-[var(--border-hairline)] text-[11px] text-[var(--text-tertiary)] leading-snug">
+                    La escena activa no tiene capas de cámara o archivo de video visibles para aplicar filtros o recorte IA.
+                  </div>
+                );
+              }
+
+              const isLayerIndependent = Boolean(fallbackTargetLayer.overrideSourceProcessing);
+              return (
+                <div className="mt-3 rounded-xl px-3 py-2 bg-[var(--studio-surface-subtle)] border border-[var(--border-hairline)] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-[var(--text-primary)] truncate">
+                      {isLayerIndependent
+                        ? `Capa independiente · ${fallbackTargetLayer.name}`
+                        : `Fuente compartida · ${fallbackTargetSource.name}`}
+                    </span>
+                    {studioPanel.onSetLayerOverrideProcessing && !fallbackTargetLayer.locked && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          studioPanel.onSetLayerOverrideProcessing?.(
+                            activeStudioScene.id,
+                            fallbackTargetLayer.id,
+                            !isLayerIndependent
+                          )
+                        }
+                        className="text-[10px] font-medium text-[var(--accent-blue)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isLayerIndependent ? 'Usar fuente compartida' : 'Hacer independiente'}
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-[var(--text-tertiary)] leading-snug">
+                    {isLayerIndependent
+                      ? 'Los cambios de color, efectos y recorte IA afectan solo a esta capa.'
+                      : 'Los cambios de color, efectos y recorte IA se comparten en todas las escenas con esta fuente.'}
+                    {activeEditableLayer && !isProcessableTarget
+                      ? ` (Seleccionaste «${activeEditableLayer.name}»; estos efectos se aplican a «${fallbackTargetLayer.name}».)`
+                      : ''}
+                  </p>
+                </div>
+              );
+            })()}
+
             <div className="flex items-center justify-between gap-2 py-3.5 border-b border-[var(--border-hairline)]">
               <div className="min-w-0">
                 <h2 className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">

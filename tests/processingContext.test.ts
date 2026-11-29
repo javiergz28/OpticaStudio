@@ -912,3 +912,108 @@ test('CP-P03-A: StudioCoordinator preserves ProgramCanvas, keeps live tracks on 
   coordinator.dispose();
   assert.ok(events.some((e) => e.startsWith('disposed:')));
 });
+
+test('CP-P03-B: explicit overrideSourceProcessing toggle isolates layer processing vs shared source without resetting ProgramCanvas or live tracks', async () => {
+  const { mediaDevices, mediaElements } = createFakeSourceAdapters();
+  const events: string[] = [];
+  const coordinator = new StudioCoordinator({
+    initialMode: 'studio',
+    storageAdapter: createMemoryStorageAdapter(),
+    sourceManagerOptions: { mediaDevices, mediaElements },
+    surfaceFactory: createMockSurfaceFactory(),
+    scheduler: createFakeScheduler(),
+    preferredBackend: 'canvas2d',
+    onProcessingInvalidate: (ev) => {
+      events.push(`${ev.type}:${'layerId' in ev ? ev.layerId : ''}`);
+    },
+  });
+
+  await coordinator.mount();
+  const initialSurface = coordinator.getProgramSurface();
+  const registry = new ProcessingContextRegistry({
+    outputSurfaceFactory: createMockOutputSurface,
+    canvasContextFactory: (key) => createCanvasProcessingContext(key, { webglAdapter: null, aiAdapter: null }),
+    frameRenderer: (_ctx, _src, _srcW, _srcH, opts) => opts.background.mode === 'transparent',
+  });
+
+  const project0 = coordinator.getProject();
+  const camSrc = project0.sources.find((s) => s.kind === 'camera')!;
+  const scene1 = project0.scenes[0];
+  const scene2 = project0.scenes[1];
+  const s1CamLayer = scene1.layers.find((l) => l.sourceId === camSrc.id)!;
+  const s2CamLayer = scene2.layers.find((l) => l.sourceId === camSrc.id)!;
+
+  // Shared source starts with teal-orange in both scenes
+  coordinator.updateSourceSharedProcessing(camSrc.id, { filterId: 'teal-orange' });
+  const videoEl = coordinator.sourceManager.getEntry(camSrc.id)!.resources.videoElement!;
+  const liveTrack = coordinator.sourceManager.getEntry(camSrc.id)!.resources.mediaStream!.getVideoTracks()[0];
+  assert.equal(liveTrack.readyState, 'live');
+
+  // Turn overrideSourceProcessing ON explicitly for Scene 1 layer
+  const onRes = coordinator.setSceneLayerOverrideProcessing(scene1.id, s1CamLayer.id, true);
+  assert.equal(onRes.ok, true);
+  assert.equal(onRes.layer?.overrideSourceProcessing, true);
+
+  // Set independent filter + transparent background only on Scene 1 layer
+  const baseBg = createDefaultLayerProcessing().background;
+  coordinator.updateSceneLayerProcessing(scene1.id, s1CamLayer.id, {
+    filterId: 'leica-bw',
+    background: { ...baseBg, mode: 'transparent' },
+  });
+
+  const latestProj = coordinator.getProject();
+  const latestCam = latestProj.sources.find((s) => s.id === camSrc.id)!;
+  const latestS1Layer = latestProj.scenes[0].layers.find((l) => l.id === s1CamLayer.id)!;
+  const latestS2Layer = latestProj.scenes[1].layers.find((l) => l.id === s2CamLayer.id)!;
+
+  assert.equal(resolveProcessingContextKey(latestS1Layer, latestCam), `layer:${s1CamLayer.id}`);
+  assert.equal(resolveProcessingContextKey(latestS2Layer, latestCam), `source:${camSrc.id}`);
+  assert.equal(resolveEffectiveLayerProcessing(latestS1Layer, latestCam).filterId, 'leica-bw');
+  assert.equal(resolveEffectiveLayerProcessing(latestS1Layer, latestCam).background.mode, 'transparent');
+  assert.equal(resolveEffectiveLayerProcessing(latestS2Layer, latestCam).filterId, 'teal-orange');
+  assert.equal(resolveEffectiveLayerProcessing(latestS2Layer, latestCam).background.mode, 'none');
+
+  // Process both contexts and verify independent outputs
+  const r1 = registry.processLayer({
+    source: latestCam,
+    layer: latestS1Layer,
+    processing: resolveEffectiveLayerProcessing(latestS1Layer, latestCam),
+    videoElement: videoEl,
+    rVfcSeq: 1,
+  });
+  const r2 = registry.processLayer({
+    source: latestCam,
+    layer: latestS2Layer,
+    processing: resolveEffectiveLayerProcessing(latestS2Layer, latestCam),
+    videoElement: videoEl,
+    rVfcSeq: 1,
+  });
+  assert.equal(r1.contextKey, `layer:${s1CamLayer.id}`);
+  assert.equal(r2.contextKey, `source:${camSrc.id}`);
+  assert.notEqual(r1.processed?.surface, r2.processed?.surface);
+
+  // Switch override OFF -> reverts to shared source, clears orphan layer context on prune, preserves live track & ProgramCanvas
+  const offRes = coordinator.setSceneLayerOverrideProcessing(scene1.id, s1CamLayer.id, false);
+  assert.equal(offRes.ok, true);
+  assert.equal(offRes.layer?.overrideSourceProcessing, false);
+  assert.ok(events.includes(`layer-override-disabled:${s1CamLayer.id}`));
+
+  const revertedLayer = coordinator.getProject().scenes[0].layers.find((l) => l.id === s1CamLayer.id)!;
+  assert.equal(resolveProcessingContextKey(revertedLayer, latestCam), `source:${camSrc.id}`);
+  assert.equal(resolveEffectiveLayerProcessing(revertedLayer, latestCam).filterId, 'teal-orange');
+
+  // Pruning with only shared context active disposes orphan layer context
+  const orphanLayerCanvas = registry.getContext(`layer:${s1CamLayer.id}`)!.outputCanvas!;
+  const pruned = registry.pruneUnusedContexts(new Set([`source:${camSrc.id}`]));
+  assert.equal(pruned, 1);
+  assert.equal(orphanLayerCanvas.width, 0);
+  assert.equal(registry.getContext(`source:${camSrc.id}`)?.disposed, false);
+
+  await coordinator.switchScene(scene2.id, { type: 'fade', durationMs: 250 });
+  assert.equal(coordinator.getProgramSurface(), initialSurface);
+  assert.equal(liveTrack.readyState, 'live');
+
+  registry.disposeAll();
+  coordinator.dispose();
+});
+

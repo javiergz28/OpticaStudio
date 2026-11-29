@@ -875,3 +875,75 @@ Aprobada expresamente por el usuario y aplicada al proyecto. Las reglas operativ
 - Base para B: commit 37f2e70, 127 pruebas y app ARM64 instalada con SHA-256 25c0844e32da59a1db85b5d9acbc49b747c400415907b6925d5f0c441809a82a.
 - Observación pendiente: exponer/verificar control explícito de procesamiento compartido versus independiente por capa en UI; API ya existente, no se afirma que el usuario probó dicho control. Resolver como ajuste acotado de integración en B sin rediseño.
 - Siguiente CP-P03-B: optimización GPU y presentación, equivalencia de blend modes y cachés; delimitar trabajo verificable sin iniciar C–E ni P04. Cada entrega incluirá checklist físico con rutas reales, instrucciones y resultado esperado.
+
+---
+
+## 16. CP-P03-B — Motor GPU: composición equivalente, cachés y presentación directa (2026-11-29)
+
+Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (commit `c0a3dea03fbc6966e53f61ddf0d7b4ae0fd8cc47`), preservando íntegramente `CP-P02-C3-R3` (`48×48`, halo de 2 radios, `960×540`, alfa premultiplicado) y `CP-P03-A` (`ProcessingContextRegistry`).
+
+### 16.1 Equivalencia de Blend Modes GPU/Canvas2D y Ping-Pong FBO Seguro (`src/engine/programCompositor.ts`)
+
+- **Semántica W3C Compositing & Blending Level 1 (`compositeBlendPixel` + `COMPOSITOR_FRAG_SRC`):**
+  - Unifica `normal`, `screen`, `multiply` y `overlay` entre `Canvas2dCompositorBackend` y `Webgl2CompositorBackend`, recuperando `Cb` desde el backdrop premultiplicado y aplicando la fórmula Porter-Duff exacta `(1 - αb)·(Cs·αs) + (1 - αs)·(Cb·αb) + (αs·αb)·B(Cb, Cs)` con alfa compuesto `αo = αs + αb·(1 - αs)` y salida premultiplicada en el FBO intermedio.
+  - Corrige además la composición de borde sobre contenido en alfa recto (`combinedA` / `straightRgb`) cuando una capa con máscara redondeada/squircle/círculo/elipse mezcla relleno y contorno.
+- **Ruta rápida y gestión segura de FBOs:**
+  - Si todas las capas visibles usan `blendMode === 'normal'`, `Webgl2CompositorBackend` dibuja directamente en el framebuffer destino (`null` o `fboA`/`fboB` durante transiciones `fade`) con `gl.clearColor(br*ba, bg*ba, bb*ba, ba)` sin asignar `blendFbo0`/`blendFbo1` ni añadir blits extra.
+  - Si al menos una capa usa `screen`, `multiply` u `overlay`, asigna perezosamente dos framebuffers reutilizables (`blendFbo0`, `blendFbo1`), copia el backdrop actual mediante `copyProgram` antes de componer sombra/contenido con `gl.disable(gl.BLEND)` y muestrea siempre el FBO opuesto (`TEXTURE1`), des-enlazando `TEXTURE0` y `TEXTURE1` al cerrar cada blit/pase para impedir feedback loops en drivers ANGLE/Metal — incluso cuando una capa posterior dibuja color sólido sin tocar `TEXTURE0`.
+  - Cero llamadas a `readPixels`, `getImageData` o copias CPU en la ruta caliente GPU. `blendFbo0`, `blendFbo1` y `copyProgram` se liberan en `releaseFbos()` y `dispose()`.
+
+### 16.2 Optimización de `StaticGraphicRasterCache` y Firmas de Fotograma (`src/engine/programCompositor.ts`)
+
+- Elimina `JSON.stringify` tanto de `StaticGraphicRasterCache` (`buildGraphicContentSignature`) como de `ProgramCompositor.computeFrameSignature` (en la ruta activa de capa y comprobación de disponibilidad).
+- Indexa entradas rasterizadas de `color`, `gradient` y `text` por clave compuesta `${resourceKey}@${w}x${h}` (y texturas WebGL2 por `${baseKey}@${rw}x${rh}` conservando `baseKey` para podar en `pruneUnusedSources`), permitiendo reutilizar el mismo recurso compartido a múltiples resoluciones sin thrashing.
+- Aplica límite LRU acotado (`MAX_STATIC_GRAPHIC_CACHE_ENTRIES = 64`), libera memoria poniendo `canvas.width = canvas.height = 0` al evictar, podar o limpiar (`clear()`), e invalida tanto caché CPU como texturas GPU al restaurar contexto WebGL (`webglcontextrestored`).
+
+### 16.3 Presentación Directa de `ProgramCanvas` en `CameraViewport` (`src/components/CameraViewport.tsx` y `src/App.tsx`)
+
+- `CameraViewport` monta directamente la superficie `studioEngine.getProgramCanvas()` dentro de `div[data-testid="program-canvas-host"]` cuando `studioLayerEditor.enabled && studioProgramCanvas && !frozen`, ocultando el lienzo `Legacy` mediante clase CSS sin desmontar `CameraViewport` ni reiniciar hardware al cambiar de pestaña/galería o al reemplazar backend WebGL2/Canvas2D.
+- Elimina de `App.tsx` la copia 2D por fotograma a resolución completa (`ctx.drawImage(progCanvas, ...)`).
+- Conserva intactos:
+  - **Congelar cuadro (`F`):** al activar `frozen` en modo Studio realiza una única captura instantánea sobre `canvasRef` y muestra el cuadro congelado mientras el bucle detiene actualización en vivo.
+  - **Histograma RGB:** en modo Studio muestrea `progCanvas` en un lienzo scratch `160×90` a ~8 Hz en lugar de copiar 1080p/4K cada fotograma.
+  - **Detección de movimiento, escáner QR/Barras, Focus Peaking y Cuentagotas:** leen de la superficie de salida activa (`activeOutputCanvas`), usando un único scratch `1×1` para muestreo puntual bajo clic cuando la superficie WebGL2 no expone contexto `2d` (cero readback en ruta caliente).
+  - **Captura de foto, Cabina, Ráfaga, Timelapse, Grabación y PiP flotante:** ya consumían directamente `getOutputCaptureCanvas()` (`ProgramCanvas`).
+
+### 16.4 Control Explícito de Procesamiento Compartido vs Independiente por Capa (`src/components/SidebarControls.tsx`)
+
+- Resuelve la observación abierta al cierre de `CP-P03-A`:
+  - En el inspector de capa de **Estudio → Óptica**, cuando la capa seleccionada es `camera` o `video-file`, se muestra el selector segmentado **Procesamiento visual (filtros e IA)** con las opciones **Fuente (compartido)** y **Capa (independiente)** (`onSetLayerOverrideProcessing`), respetando el estado `locked` de la capa y excluyendo explícitamente fuentes no procesables (`screen`, `window`, `image`, gráficos y audio) con mensaje informativo correcto.
+  - En la pestaña superior **Filtros**, se añade una cabecera contextual visible que indica si los filtros, efectos y recorte IA se aplican sobre **Capa independiente** o **Fuente compartida**, con acceso directo **Hacer independiente / Usar fuente compartida** (respetando capas bloqueadas) o aviso claro si la capa seleccionada no admite filtros/IA.
+
+### 16.5 Archivos Modificados y Verificación (`CP-P03-B`)
+
+- **Modificados:** `src/engine/programCompositor.ts`, `src/components/CameraViewport.tsx`, `src/components/SidebarControls.tsx`, `src/App.tsx`, `tests/programCompositor.test.ts`, `tests/processingContext.test.ts`, `tests/electron/c3-pixels.ts`, `PROJECT-MASTER.md`.
+- **Verificación ejecutada en entorno Linux (sandbox):**
+  - `npm test` (`tsx --test tests/*.test.ts`): **131/131 pruebas superadas** (`127` base de `CP-P03-A` + `3` pruebas en `tests/programCompositor.test.ts` de aritmética W3C, ping-pong WebGL2 sin feedback loops/fade y `StaticGraphicRasterCache`/firmas sin `JSON.stringify` + `1` prueba en `tests/processingContext.test.ts` de alternancia `overrideSourceProcessing` con preservación de `ProgramCanvas` y pistas vivas). Nota: pruebas unitarias en Node usan contextos WebGL2/Canvas2D simulados.
+  - `npm run lint` (`tsc --noEmit && tsc -p electron/tsconfig.json --noEmit`): **0 errores**.
+  - `npm run build` y `node scripts/build-electron.mjs`: compilación Web (`dist/`) y Electron (`dist-electron/`) correcta.
+  - Empaquetado con `esbuild` de `tests/electron/c3-pixels.ts`: correcto (`435,220` bytes), incluyendo las pruebas originales C3 y la nueva suite de equivalencia de píxeles Canvas2D vs WebGL2 (`normal`, `screen`, `multiply`, `overlay`, fondo opaco y `rgba(0,0,0,0)`, alfa parcial, opacidad `0.8`, máscara redondeada con borde `2px` y transición `fade`).
+  - **Pendiente de ejecución física en macOS ARM64:** la ejecución de `npx electron tests/electron/c3-runner.cjs` no pudo correr en este contenedor Linux porque falta la librería gráfica `libgtk-3.so.0` y GPU Metal/ANGLE real.
+  - Archivos protegidos sin cambios (`package-lock.json` SHA-256 `4a18b3173af07dc1347e0ae89defc004537465e6b50fe07574a16e0e16807bb0`, `build-resources/icon.icns` `1d44fdcc29cd031a91e4ca5cc86e4a350a9661d08393528ce0c3dd232e60ec73`, `build-resources/icon.png` `9d7b65e01da51627706a8ba76203df569b8859db4f281b496e81374299517b1b`, `electron/*`, `.github/workflows/*`, `public/mediapipe/*`); sin archivos `*sync*` ni `*Test*` en `public/` o `dist/`.
+- **Limitaciones honestas y alcance UI:**
+  - El motor y las pruebas ya implementan y verifican `normal`, `screen`, `multiply` y `overlay` en WebGL2 y Canvas2D, pero la sección de estilo de capa en `SidebarControls.tsx` **todavía no incluye un selector visual de modo de fusión (`blendMode`)**; por tanto, las pruebas visuales de usuario cubren la composición directa actual y la verificación pixel-a-pixel de los blend modes se ejecuta mediante el arnés Chromium `tests/electron/c3-runner.cjs`.
+  - Siguen intencionadamente fuera de este checkpoint: `CP-P03-C..E`, `CP-P04` y `CP-P05`.
+
+### 16.6 Checklist de Aceptación Física macOS ARM64 (`CP-P03-B`)
+
+1. **Verificación técnica automatizada y píxeles Chromium/ANGLE Metal**
+   - Ruta: Terminal en `~/Documents/GitHub/OpticaStudio-DEV-SHARED` (antes de empaquetar/instalar):
+     - Ejecutar `npm test`, `npm run lint`, `npm run desktop:build` y `npx electron tests/electron/c3-runner.cjs`.
+   - Resultado esperado: **131/131** pruebas Node superadas, `0` errores TypeScript, compilación ARM64 correcta y salida `C3 ELECTRON PASS` en consola mostrando paridad Canvas2D vs WebGL2 (`cpP03BBlendParity`) junto a todos los checks C3 R3 (`960×540`, borde premultiplicado, recorte MediaPipe local y recuperación CPU).
+2. **Presentación directa GPU en visor sin regresiones de modos ni galería**
+   - Ruta: Barra superior (`Estudio`) → Panel izquierdo (**Estudio** activo / `Studio Engine activo`) → cambiar entre pestañas **Estudio**, **Filtros**, **Cabina**, **Grabación**, **Galería** y volver a **Estudio**; pulsar **Congelar cuadro** (icono en barra inferior del visor o tecla `F`) y volver a pulsar para reanudar; activar **Modo Cine** (icono en barra superior o tecla `C`).
+   - Resultado esperado: video en vivo nítido sin parpadeos ni reinicio de cámara al navegar o volver desde **Galería**; el cuadro congelado muestra el fotograma exacto compuesto en Studio y al reanudar continúa fluido.
+3. **Histograma RGB, Cuentagotas y Focus Peaking sobre presentación directa**
+   - Ruta: Barra superior **Estudio** → subpestaña derecha **Utilidades** → activar **Mostrar histograma RGB**; activar **Cuentagotas** y hacer clic sobre un área de color del visor; subpestaña **Óptica** → **Enfoque y Área** → activar **Focus Peaking (Resalte nítido)**.
+   - Resultado esperado: el histograma muestra barras RGB en tiempo real sin tirones; el cuentagotas devuelve color hex/RGB real del fotograma mostrado en el visor; el focus peaking resalta bordes nítidos sin bloquear la imagen.
+4. **Control explícito Fuente (compartido) vs Capa (independiente) en UI**
+   - Ruta: Panel izquierdo → **Escenas** (verificar una escena con cámara en `Presentador Flotante` y otra escena con la misma cámara en `Cámara Principal`) → seleccionar la capa de cámara en **Capas** o en el selector `Seleccionar capa visual a editar` bajo **Estudio → Óptica** → localizar **Procesamiento visual (filtros e IA)** (`Fuente (compartido)` / `Capa (independiente)`) → abrir pestaña superior **Filtros** y alternar filtro o recorte **Fondo transparente** usando el botón **Hacer independiente** / **Usar fuente compartida** de la cabecera contextual.
+   - Resultado esperado: cuando está en **Capa (independiente)**, el filtro y el recorte R3 aplican solo a esa escena sin alterar la otra escena; al cambiar a **Fuente (compartido)** hereda el procesamiento común sin cortar pistas ni parpadear. Al seleccionar una fuente de pantalla/ventana/imagen/texto, aparece el aviso de resolución original y no se muestran opciones de IA/filtros para esa capa.
+5. **Capturas y grabación continua con motor optimizado**
+   - Ruta: Visor inferior **Foto**, pestaña **Cabina**, pestaña **Grabación** (`Iniciar grabación` breve de 5–10 s sobre escena compuesta con texto/degradado + cámara recortada) y revisión en **Galería**.
+   - Resultado esperado: capturas, cabina y vídeo grabado coinciden exactamente con el visor principal y se guardan en **Galería** sin degradación de calidad ni desincronización perceptible.
+

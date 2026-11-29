@@ -335,6 +335,8 @@ export default function App() {
   const secondaryVideoElRef = useRef<HTMLVideoElement | null>(null);
   const outputPipVideoRef = useRef<HTMLVideoElement | null>(null);
   const unavailableCameraCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const analysisScratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wasFrozenInStudioRef = useRef(false);
   const processingRegistryRef = useRef<ProcessingContextRegistry | null>(null);
   const videoFrameSeqMapRef = useRef<WeakMap<HTMLVideoElement, number>>(new WeakMap());
   const videoFrameRvfcRegisteredRef = useRef<WeakSet<HTMLVideoElement>>(new WeakSet());
@@ -2299,25 +2301,34 @@ export default function App() {
       const canvas = canvasRef.current;
       const isStudioMode = engineModeRef.current === 'studio';
 
-      if (canvas) {
-        const targetW = s.dims.w;
-        const targetH = s.dims.h;
+      if (isStudioMode) {
+        const coordEngine = studioEngineRef.current;
+        const progCanvas = coordEngine.getProgramCanvas();
 
-        if (!isStudioMode && (canvas.width !== targetW || canvas.height !== targetH)) {
-          canvas.width = targetW;
-          canvas.height = targetH;
-        }
-
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (ctx && !s.frozen) {
-          if (isStudioMode) {
-            // Modo Studio Engine: ProcessingContextRegistry procesa por contexto (sourceId / layerId)
-            // y entrega superficies aisladas al ProgramCompositor sin capturar hardware duplicado.
-            const coordEngine = studioEngineRef.current;
-            if (!processingRegistryRef.current) {
-              processingRegistryRef.current = new ProcessingContextRegistry();
+        if (s.frozen) {
+          if (!wasFrozenInStudioRef.current && canvas && progCanvas && progCanvas.width > 0 && progCanvas.height > 0) {
+            if (canvas.width !== progCanvas.width || canvas.height !== progCanvas.height) {
+              canvas.width = progCanvas.width;
+              canvas.height = progCanvas.height;
             }
-            const registry = processingRegistryRef.current;
+            const freezeCtx = canvas.getContext('2d', { willReadFrequently: true });
+            if (freezeCtx) {
+              freezeCtx.clearRect(0, 0, canvas.width, canvas.height);
+              freezeCtx.drawImage(progCanvas, 0, 0, canvas.width, canvas.height);
+              wasFrozenInStudioRef.current = true;
+            }
+          }
+          rafId = requestAnimationFrame(renderLoop);
+          return;
+        }
+        wasFrozenInStudioRef.current = false;
+
+        // Modo Studio Engine: ProcessingContextRegistry procesa por contexto (sourceId / layerId)
+        // y entrega superficies aisladas al ProgramCompositor sin capturar hardware duplicado.
+        if (!processingRegistryRef.current) {
+          processingRegistryRef.current = new ProcessingContextRegistry();
+        }
+        const registry = processingRegistryRef.current;
 
             activeContextKeys.clear();
             activeTargetKeys.clear();
@@ -2430,23 +2441,21 @@ export default function App() {
             coordEngine.pruneProcessedLayerSurfaces(activeTargetKeys);
             pruneBackgroundImageCache(activeBgUrls);
 
-            const focusTarget = activeStudioProcessingTargetRef.current;
-            activeStudioCanvasContextRef.current = focusTarget
-              ? registry.getContext(focusTarget.contextKey)?.canvasContext ?? null
-              : null;
-
-            // Presentación 1:1 en CameraViewport desde ProgramCanvas (sin duplicar composición)
-            const progCanvas = coordEngine.getProgramCanvas();
-            if (progCanvas && progCanvas.width > 0 && progCanvas.height > 0) {
-              if (canvas.width !== progCanvas.width || canvas.height !== progCanvas.height) {
-                canvas.width = progCanvas.width;
-                canvas.height = progCanvas.height;
-              }
-              ctx.clearRect(0, 0, canvas.width, canvas.height);
-              ctx.drawImage(progCanvas, 0, 0, canvas.width, canvas.height);
-            }
-          } else {
-            let primarySource: HTMLVideoElement | HTMLCanvasElement | null = null;
+        const focusTarget = activeStudioProcessingTargetRef.current;
+        activeStudioCanvasContextRef.current = focusTarget
+          ? registry.getContext(focusTarget.contextKey)?.canvasContext ?? null
+          : null;
+      } else if (canvas) {
+        wasFrozenInStudioRef.current = false;
+        const targetW = s.dims.w;
+        const targetH = s.dims.h;
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx && !s.frozen) {
+          let primarySource: HTMLVideoElement | HTMLCanvasElement | null = null;
             let srcW = 1920;
             let srcH = 1080;
 
@@ -2542,94 +2551,121 @@ export default function App() {
                 },
                 dualCamSource
               );
+          }
+        }
+      }
+
+      const activeOutputCanvas = isStudioMode
+        ? studioEngineRef.current.getProgramCanvas()
+        : canvas;
+
+      if (!s.frozen && activeOutputCanvas && activeOutputCanvas.width > 0 && activeOutputCanvas.height > 0) {
+        // Live Histogram (~8fps, muestreo ligero 160x90 en modo Studio sin copiar 1080p/4K)
+        if (s.showHistogram && now - lastHistogramTime > 125) {
+          if (isStudioMode) {
+            if (!analysisScratchCanvasRef.current) {
+              analysisScratchCanvasRef.current = document.createElement('canvas');
+            }
+            const aCanvas = analysisScratchCanvasRef.current;
+            if (aCanvas.width !== 160 || aCanvas.height !== 90) {
+              aCanvas.width = 160;
+              aCanvas.height = 90;
+            }
+            const aCtx = aCanvas.getContext('2d', { willReadFrequently: true });
+            if (aCtx) {
+              aCtx.clearRect(0, 0, 160, 90);
+              aCtx.drawImage(activeOutputCanvas, 0, 0, 160, 90);
+              setHistogram(computeHistogram(aCtx, 160, 90));
+            }
+          } else {
+            const legacyCtx = activeOutputCanvas.getContext('2d', { willReadFrequently: true });
+            if (legacyCtx) {
+              setHistogram(
+                computeHistogram(legacyCtx, activeOutputCanvas.width, activeOutputCanvas.height)
+              );
             }
           }
+          lastHistogramTime = now;
+        }
 
-          // Live Histogram (~8fps)
-          if (s.showHistogram && now - lastHistogramTime > 125) {
-            setHistogram(computeHistogram(ctx, canvas.width, canvas.height));
-            lastHistogramTime = now;
+        // Motion Detection (~6fps)
+        if (s.motionActive && now - lastMotionTime > 160) {
+          const score = computeMotionScore(activeOutputCanvas);
+          setMotionScore(score);
+          if (score >= s.motionSensitivity && now - lastMotionCaptureRef.current > 3000) {
+            lastMotionCaptureRef.current = now;
+            s.captureCurrentCanvasItem(`Alerta Movimiento (${score}%)`).then((item) => {
+              setMotionEvents((prev) => [
+                {
+                  id: `${Date.now()}`,
+                  timestamp: Date.now(),
+                  score,
+                  capturedUrl: item?.url,
+                },
+                ...prev.slice(0, 14),
+              ]);
+            });
           }
+          lastMotionTime = now;
+        }
 
-          // Motion Detection (~6fps)
-          if (s.motionActive && now - lastMotionTime > 160) {
-            const score = computeMotionScore(canvas);
-            setMotionScore(score);
-            if (score >= s.motionSensitivity && now - lastMotionCaptureRef.current > 3000) {
-              lastMotionCaptureRef.current = now;
-              s.captureCurrentCanvasItem(`Alerta Movimiento (${score}%)`).then((item) => {
-                setMotionEvents((prev) => [
-                  {
-                    id: `${Date.now()}`,
-                    timestamp: Date.now(),
-                    score,
-                    capturedUrl: item?.url,
-                  },
-                  ...prev.slice(0, 14),
-                ]);
+        // Real-time AI Subject / Face Recognition (~12fps on aligned raw frame)
+        const activeFocus = isStudioMode
+          ? activeStudioProcessingTargetRef.current?.processing.focus ?? s.focus
+          : s.focus;
+        if ((activeFocus.aiTrackingEnabled || activeFocus.aiAutoFocus) && now - lastAiDetTime > 85) {
+          lastAiDetTime = now;
+          const alignedRaw = isStudioMode
+            ? (activeStudioCanvasContextRef.current
+                ? getAlignedRawCanvas(activeStudioCanvasContextRef.current)
+                : null)
+            : getAlignedRawCanvas();
+          if (alignedRaw) {
+            const boxes = detectSubjectsWithAi(alignedRaw);
+            hadSubjectsPreviously = boxes.length > 0;
+            setDetectedSubjects(boxes);
+            if (
+              activeFocus.aiAutoFocus &&
+              !activeFocus.selectingArea &&
+              boxes.length > 0
+            ) {
+              const primary = boxes[0];
+              handleChangeFocus((prev) => {
+                const dx = primary.focusX - prev.areaX;
+                const dy = primary.focusY - prev.areaY;
+                if (Math.hypot(dx, dy) < 0.018) return prev;
+                return {
+                  ...prev,
+                  areaX: prev.areaX + dx * 0.42,
+                  areaY: prev.areaY + dy * 0.42,
+                };
               });
             }
-            lastMotionTime = now;
           }
+        } else if (!activeFocus.aiTrackingEnabled && !activeFocus.aiAutoFocus && hadSubjectsPreviously) {
+          hadSubjectsPreviously = false;
+          setDetectedSubjects([]);
+        }
 
-          // Real-time AI Subject / Face Recognition (~12fps on aligned raw frame)
-          const activeFocus = isStudioMode
-            ? activeStudioProcessingTargetRef.current?.processing.focus ?? s.focus
-            : s.focus;
-          if ((activeFocus.aiTrackingEnabled || activeFocus.aiAutoFocus) && now - lastAiDetTime > 85) {
-            lastAiDetTime = now;
-            const alignedRaw = isStudioMode
-              ? (activeStudioCanvasContextRef.current
-                  ? getAlignedRawCanvas(activeStudioCanvasContextRef.current)
-                  : null)
-              : getAlignedRawCanvas();
-            if (alignedRaw) {
-              const boxes = detectSubjectsWithAi(alignedRaw);
-              hadSubjectsPreviously = boxes.length > 0;
-              setDetectedSubjects(boxes);
-              if (
-                activeFocus.aiAutoFocus &&
-                !activeFocus.selectingArea &&
-                boxes.length > 0
-              ) {
-                const primary = boxes[0];
-                handleChangeFocus((prev) => {
-                  const dx = primary.focusX - prev.areaX;
-                  const dy = primary.focusY - prev.areaY;
-                  if (Math.hypot(dx, dy) < 0.018) return prev;
-                  return {
-                    ...prev,
-                    areaX: prev.areaX + dx * 0.42,
-                    areaY: prev.areaY + dy * 0.42,
-                  };
-                });
-              }
+        // Native Barcode / QR Detection (~2.5fps)
+        if (s.qrScanning && s.qrSupported && now - lastQrTime > 400) {
+          lastQrTime = now;
+          const Detector = (
+            window as unknown as {
+              BarcodeDetector?: new () => {
+                detect: (source: HTMLCanvasElement) => Promise<Array<{ rawValue: string }>>;
+              };
             }
-          } else if (!activeFocus.aiTrackingEnabled && !activeFocus.aiAutoFocus && hadSubjectsPreviously) {
-            hadSubjectsPreviously = false;
-            setDetectedSubjects([]);
-          }
-
-          // Native Barcode / QR Detection (~2.5fps)
-          if (s.qrScanning && s.qrSupported && now - lastQrTime > 400) {
-            lastQrTime = now;
-            const Detector = (
-              window as unknown as {
-                BarcodeDetector?: new () => {
-                  detect: (source: HTMLCanvasElement) => Promise<Array<{ rawValue: string }>>;
-                };
-              }
-            ).BarcodeDetector;
-            if (Detector) {
-              new Detector()
-                .detect(canvas)
-                .then((codes) => {
-                  if (codes.length > 0 && codes[0].rawValue) {
-                    setLastQrResult(codes[0].rawValue);
-                  }
-                })
-                .catch(() => {});
-            }
+          ).BarcodeDetector;
+          if (Detector) {
+            new Detector()
+              .detect(activeOutputCanvas)
+              .then((codes) => {
+                if (codes.length > 0 && codes[0].rawValue) {
+                  setLastQrResult(codes[0].rawValue);
+                }
+              })
+              .catch(() => {});
           }
         }
       }
@@ -2903,6 +2939,16 @@ export default function App() {
     onToggleLayerLock: (sceneId, layerId, locked) => {
       studioEngine.setSceneLayerLocked(sceneId, layerId, locked);
     },
+    onSetLayerOverrideProcessing: (sceneId, layerId, enabled) => {
+      const res = studioEngine.setSceneLayerOverrideProcessing(sceneId, layerId, enabled);
+      if (res.ok) {
+        showToast(
+          enabled
+            ? 'Procesamiento independiente activado para esta capa'
+            : 'Capa vinculada al procesamiento compartido de fuente'
+        );
+      }
+    },
     onReorderLayers: (sceneId, orderedLayerIds) => {
       studioEngine.reorderSceneLayers(sceneId, orderedLayerIds);
     },
@@ -3053,6 +3099,10 @@ export default function App() {
 
         <CameraViewport
           hiddenForGallery={activeTab === 'gallery'}
+          studioProgramCanvas={
+            studioEngine.engineMode === 'studio' ? studioEngine.getProgramCanvas() : null
+          }
+          studioBackendKind={studioEngine.backendKind}
           cinemaMode={cinemaMode}
           onToggleCinemaMode={() => setCinemaMode((v) => !v)}
           canvasRef={canvasRef}

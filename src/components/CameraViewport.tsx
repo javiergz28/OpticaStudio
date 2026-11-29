@@ -48,6 +48,7 @@ import type {
   StudioScene,
   StudioSource,
 } from '../types/studio';
+import type { CompositorBackendKind } from '../engine/programCompositor';
 import {
   computeLayerCornerResizeTransform,
   computeLayerDragTransform,
@@ -177,6 +178,8 @@ interface CameraViewportProps {
   cinemaMode?: boolean;
   onToggleCinemaMode?: () => void;
   hiddenForGallery?: boolean;
+  studioProgramCanvas?: HTMLCanvasElement | null;
+  studioBackendKind?: CompositorBackendKind | 'none';
   studioLayerEditor?: StudioLayerEditorProps;
   studioDisplayPopover?: StudioDisplayPopoverProps;
 }
@@ -247,11 +250,15 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
   cinemaMode = false,
   onToggleCinemaMode,
   hiddenForGallery = false,
+  studioProgramCanvas = null,
+  studioBackendKind = 'none',
   studioLayerEditor,
   studioDisplayPopover,
 }) => {
   const outerStageRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const programHostRef = useRef<HTMLDivElement | null>(null);
+  const eyedropperScratchRef = useRef<HTMLCanvasElement | null>(null);
   const peakingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prompterScrollRef = useRef<HTMLDivElement | null>(null);
   const shareDisplayBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -315,20 +322,48 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
     return () => ro.disconnect();
   }, [hiddenForGallery, cinemaMode]);
 
+  const isDirectProgramActive = Boolean(
+    studioLayerEditor?.enabled && studioProgramCanvas && !frozen
+  );
+
+  useEffect(() => {
+    const host = programHostRef.current;
+    if (!host) return;
+    if (!studioLayerEditor?.enabled || !studioProgramCanvas) {
+      while (host.firstChild) {
+        host.removeChild(host.firstChild);
+      }
+      return;
+    }
+
+    studioProgramCanvas.className = 'w-full h-full block';
+    studioProgramCanvas.style.width = '100%';
+    studioProgramCanvas.style.height = '100%';
+    studioProgramCanvas.style.display = 'block';
+
+    if (studioProgramCanvas.parentElement !== host) {
+      while (host.firstChild) {
+        host.removeChild(host.firstChild);
+      }
+      host.appendChild(studioProgramCanvas);
+    }
+  }, [studioLayerEditor?.enabled, studioProgramCanvas, studioBackendKind]);
+
   useEffect(() => {
     if (!focus.peakingEnabled || hiddenForGallery) return;
     let rafId = 0;
     let lastUpdate = 0;
     const tick = (now: number) => {
-      if (now - lastUpdate > 90 && canvasRef.current && peakingCanvasRef.current) {
-        renderFocusPeakingOverlay(canvasRef.current, peakingCanvasRef.current);
+      const srcCanvas = isDirectProgramActive ? studioProgramCanvas : canvasRef.current;
+      if (now - lastUpdate > 90 && srcCanvas && peakingCanvasRef.current) {
+        renderFocusPeakingOverlay(srcCanvas, peakingCanvasRef.current);
         lastUpdate = now;
       }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [focus.peakingEnabled, canvasRef, hiddenForGallery]);
+  }, [focus.peakingEnabled, canvasRef, studioProgramCanvas, isDirectProgramActive, hiddenForGallery]);
 
   useEffect(() => {
     if (!teleprompter.enabled || !teleprompter.playing || hiddenForGallery) return;
@@ -354,18 +389,37 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
     const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
 
-    if (eyedropperActive && canvasRef.current) {
-      const c = canvasRef.current;
-      const ctx = c.getContext('2d');
-      if (ctx) {
-        const px = Math.min(c.width - 1, Math.max(0, Math.floor(normX * c.width)));
-        const py = Math.min(c.height - 1, Math.max(0, Math.floor(normY * c.height)));
-        const pixel = ctx.getImageData(px, py, 1, 1).data;
-        const hex = `#${[pixel[0], pixel[1], pixel[2]]
-          .map((v) => v.toString(16).padStart(2, '0'))
-          .join('')
-          .toUpperCase()}`;
-        onSampleColor({ hex, r: pixel[0], g: pixel[1], b: pixel[2], x: px, y: py });
+    if (eyedropperActive) {
+      const activeCanvas = isDirectProgramActive ? studioProgramCanvas : canvasRef.current;
+      if (activeCanvas && activeCanvas.width > 0 && activeCanvas.height > 0) {
+        const px = Math.min(activeCanvas.width - 1, Math.max(0, Math.floor(normX * activeCanvas.width)));
+        const py = Math.min(activeCanvas.height - 1, Math.max(0, Math.floor(normY * activeCanvas.height)));
+        let pixel: Uint8ClampedArray | null = null;
+        const ctx2d = activeCanvas.getContext('2d');
+        if (ctx2d) {
+          pixel = ctx2d.getImageData(px, py, 1, 1).data;
+        } else {
+          if (!eyedropperScratchRef.current) {
+            eyedropperScratchRef.current = document.createElement('canvas');
+            eyedropperScratchRef.current.width = 1;
+            eyedropperScratchRef.current.height = 1;
+          }
+          const scratchCtx = eyedropperScratchRef.current.getContext('2d', {
+            willReadFrequently: true,
+          });
+          if (scratchCtx) {
+            scratchCtx.clearRect(0, 0, 1, 1);
+            scratchCtx.drawImage(activeCanvas, px, py, 1, 1, 0, 0, 1, 1);
+            pixel = scratchCtx.getImageData(0, 0, 1, 1).data;
+          }
+        }
+        if (pixel) {
+          const hex = `#${[pixel[0], pixel[1], pixel[2]]
+            .map((v) => v.toString(16).padStart(2, '0'))
+            .join('')
+            .toUpperCase()}`;
+          onSampleColor({ hex, r: pixel[0], g: pixel[1], b: pixel[2], x: px, y: py });
+        }
       }
       return;
     }
@@ -844,7 +898,15 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
                     : 'cursor-default'
             }`}
           >
-            <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block" />
+            <div
+              ref={programHostRef}
+              data-testid="program-canvas-host"
+              className={`absolute inset-0 w-full h-full ${isDirectProgramActive ? 'block' : 'hidden'}`}
+            />
+            <canvas
+              ref={canvasRef}
+              className={`absolute inset-0 w-full h-full block ${isDirectProgramActive ? 'hidden' : ''}`}
+            />
 
             {/* Guías visuales de alineación y marco interactivo de capa de cámara (solo UI, excluidos de ProgramCanvas) */}
             {snapGuides.length > 0 && !cinemaMode && (

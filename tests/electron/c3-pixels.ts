@@ -80,6 +80,189 @@ async function run(){
     if(i>0)times.push(performance.now()-start);
   }
   results.push({model:'local MediaPipe loaded and produced mask',dimensions:[actual!.width,actual!.height],alpha:actualAlpha,loadingFallback:true,errorFallback:true,cpuRecovery:true,refinedDimensions:[960,540],maskPipelineMs:times});
+
+  // CP-P03-B: Equivalencia de píxeles Canvas2D vs WebGL2 en blend modes (normal, screen, multiply, overlay)
+  // con fondo opaco, fondo semitransparente/transparente, alfa parcial, opacidad, borde redondeado, orden de capas y fade.
+  const blendModes = ['normal', 'screen', 'multiply', 'overlay'] as const;
+  const baseOpaque = canvas();
+  const baseOpaqueCtx = baseOpaque.getContext('2d')!;
+  baseOpaqueCtx.fillStyle = '#3874b0';
+  baseOpaqueCtx.fillRect(0, 0, W, H);
+
+  const basePartial = canvas();
+  const basePartialCtx = basePartial.getContext('2d')!;
+  basePartialCtx.clearRect(0, 0, W, H);
+  basePartialCtx.fillStyle = 'rgba(56, 116, 176, 0.5)';
+  basePartialCtx.fillRect(0, 0, W, H);
+
+  const blendSrc = canvas();
+  const blendSrcCtx = blendSrc.getContext('2d')!;
+  blendSrcCtx.clearRect(0, 0, W, H);
+  // Mitad izquierda: color vivo opaco con opacidad de capa 0.8
+  blendSrcCtx.fillStyle = 'rgba(210, 96, 48, 1)';
+  blendSrcCtx.fillRect(0, 0, W / 2, H);
+  // Mitad derecha: alfa parcial (128/255) para validar composición Porter-Duff + blend
+  blendSrcCtx.fillStyle = 'rgba(210, 96, 48, 0.502)';
+  blendSrcCtx.fillRect(W / 2, 0, W / 2, H);
+
+  const blendSources: StudioSource[] = [
+    { id: 'base', kind: 'image', name: 'base', assetRef: 'test://base', intrinsicWidth: W, intrinsicHeight: H, createdAt: 1 },
+    { id: 'top', kind: 'image', name: 'top', assetRef: 'test://top', intrinsicWidth: W, intrinsicHeight: H, createdAt: 1 },
+  ];
+
+  const blendCompareResults: Record<string, unknown> = {};
+
+  for (const mode of blendModes) {
+    const sampleMode = (backdropKind: 'opaque' | 'partial') => {
+      const outputs: Record<'canvas2d' | 'webgl2', { left: number[]; right: number[]; border: number[]; fade: number[] }> = {
+        canvas2d: { left: [], right: [], border: [], fade: [] },
+        webgl2: { left: [], right: [], border: [], fade: [] },
+      };
+      for (const backend of ['canvas2d', 'webgl2'] as const) {
+        let fakeNow = 1000;
+        const out = canvas();
+        const comp = new ProgramCompositor({
+          surface: out,
+          width: W,
+          height: H,
+          preferredBackend: backend,
+          now: () => fakeNow,
+        });
+        const sceneA: StudioScene = {
+          id: 'blend-a',
+          name: 'blend-a',
+          backgroundColor: backdropKind === 'opaque' ? '#000000' : 'rgba(0,0,0,0)',
+          transition: { type: 'cut', durationMs: 0 },
+          layers: [
+            {
+              id: 'l_base',
+              sourceId: 'base',
+              name: 'base',
+              zIndex: 0,
+              visible: true,
+              locked: false,
+              overrideSourceProcessing: false,
+              transform: { ...DEFAULT_LAYER_TRANSFORM },
+              style: { ...DEFAULT_LAYER_STYLE },
+            },
+            {
+              id: 'l_top',
+              sourceId: 'top',
+              name: 'top',
+              zIndex: 1,
+              visible: true,
+              locked: false,
+              overrideSourceProcessing: false,
+              transform: { ...DEFAULT_LAYER_TRANSFORM, x: 0.1, y: 0.1, width: 0.8, height: 0.8 },
+              style: {
+                ...DEFAULT_LAYER_STYLE,
+                opacity: 0.8,
+                blendMode: mode,
+                maskShape: 'rounded',
+                borderRadiusPx: 8,
+                borderWidthPx: 2,
+                borderColor: '#ffffff',
+              },
+            },
+          ],
+          audioSourceIds: [],
+          createdAt: 1,
+          updatedAt: 1,
+        };
+        const sceneB: StudioScene = {
+          id: 'blend-b',
+          name: 'blend-b',
+          backgroundColor: '#102030',
+          transition: { type: 'fade', durationMs: 400 },
+          layers: [
+            {
+              id: 'l_b',
+              sourceId: 'base',
+              name: 'base',
+              zIndex: 0,
+              visible: true,
+              locked: false,
+              overrideSourceProcessing: false,
+              transform: { ...DEFAULT_LAYER_TRANSFORM },
+              style: { ...DEFAULT_LAYER_STYLE },
+            },
+          ],
+          audioSourceIds: [],
+          createdAt: 1,
+          updatedAt: 1,
+        };
+
+        comp.setSceneData(sceneA, blendSources);
+        comp.setProcessedLayerSurface('base', {
+          surface: backdropKind === 'opaque' ? baseOpaque : basePartial,
+          width: W,
+          height: H,
+          alphaMode: 'straight',
+          frameVersion: 1,
+        });
+        comp.setProcessedLayerSurface('top', {
+          surface: blendSrc,
+          width: W,
+          height: H,
+          alphaMode: 'straight',
+          frameVersion: 1,
+        });
+        comp.renderFrameNow();
+
+        const read = canvas();
+        const readCtx = read.getContext('2d')!;
+        readCtx.fillStyle = '#000000';
+        readCtx.fillRect(0, 0, W, H);
+        readCtx.drawImage(out, 0, 0);
+        outputs[backend].left = pixel(read, 28, 32);
+        outputs[backend].right = pixel(read, 68, 32);
+        outputs[backend].border = pixel(read, 48, 7);
+
+        comp.transitionToScene(sceneB, { type: 'fade', durationMs: 400 });
+        fakeNow += 200;
+        comp.renderFrameNow();
+        readCtx.fillStyle = '#000000';
+        readCtx.fillRect(0, 0, W, H);
+        readCtx.drawImage(out, 0, 0);
+        outputs[backend].fade = pixel(read, 28, 32);
+        comp.dispose();
+      }
+
+      check(
+        close(outputs.canvas2d.left, outputs.webgl2.left, 6),
+        `CP-P03-B ${mode} (${backdropKind}) left mismatch c2d=${outputs.canvas2d.left} gl=${outputs.webgl2.left}`
+      );
+      check(
+        close(outputs.canvas2d.right, outputs.webgl2.right, 6),
+        `CP-P03-B ${mode} (${backdropKind}) right partial-alpha mismatch c2d=${outputs.canvas2d.right} gl=${outputs.webgl2.right}`
+      );
+      check(
+        close(outputs.canvas2d.border, outputs.webgl2.border, 10),
+        `CP-P03-B ${mode} (${backdropKind}) border mismatch c2d=${outputs.canvas2d.border} gl=${outputs.webgl2.border}`
+      );
+      check(
+        close(outputs.canvas2d.fade, outputs.webgl2.fade, 8),
+        `CP-P03-B ${mode} (${backdropKind}) fade mismatch c2d=${outputs.canvas2d.fade} gl=${outputs.webgl2.fade}`
+      );
+      return outputs;
+    };
+
+    blendCompareResults[mode] = {
+      opaque: sampleMode('opaque'),
+      partial: sampleMode('partial'),
+    };
+  }
+
+  // Asegura que screen, multiply y overlay producen colores genuinamente distintos entre sí en WebGL2
+  const scrPx = (blendCompareResults.screen as { opaque: { webgl2: { left: number[] } } }).opaque.webgl2.left;
+  const mulPx = (blendCompareResults.multiply as { opaque: { webgl2: { left: number[] } } }).opaque.webgl2.left;
+  const ovlPx = (blendCompareResults.overlay as { opaque: { webgl2: { left: number[] } } }).opaque.webgl2.left;
+  check(!close(scrPx, mulPx, 10), 'screen and multiply must not collapse');
+  check(!close(scrPx, ovlPx, 10), 'screen and overlay must not collapse');
+  check(!close(mulPx, ovlPx, 10), 'multiply and overlay must not collapse');
+
+  results.push({ cpP03BBlendParity: blendCompareResults });
   return results;
 }
 (window as any).c3Run=run;
+

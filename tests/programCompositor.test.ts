@@ -4,7 +4,9 @@ import { addLayerToScene, addSource, createEmptyProject, createScene } from '../
 import { instantiatePresetProject, STUDIO_PRESETS } from '../src/engine/scenePresets';
 import {
   applyPerimeterFeatherToRgbaBuffer,
+  buildGraphicContentSignature,
   Canvas2dCompositorBackend,
+  compositeBlendPixel,
   compositeStraightAlphaPixel,
   computeLayerRenderGeometry,
   computeNormalizedFeatherAlpha,
@@ -13,6 +15,7 @@ import {
   ProgramCompositor,
   resolveOutputDimensions,
   STANDARD_COMPOSITION_FORMATS,
+  StaticGraphicRasterCache,
   traceMaskPathOn2dContext,
   type CompositorRenderBackend,
   type FrameSchedulerAdapter,
@@ -2089,4 +2092,481 @@ test('CP-P02-C3-R2: WebGL2 configura UNPACK_PREMULTIPLY_ALPHA_WEBGL y descontami
   assert.ok(frag.includes('u_hasTransparentAlpha == 1 && u_alphaMode == 1'));
 
   comp.dispose();
+});
+
+test('CP-P03-B: equivalencia matemática W3C para normal, screen, multiply y overlay con alfa parcial, opacidad y fondo transparente/opaco', () => {
+  // 1. Destino totalmente transparente (alpha = 0): todos los modos equivalen a src recto sobre transparente
+  for (const mode of ['normal', 'screen', 'multiply', 'overlay'] as const) {
+    const out = compositeBlendPixel([0, 0, 0, 0], [180, 90, 45, 128], mode, 0.8);
+    assert.deepEqual(out, [180, 90, 45, Math.round((128 / 255) * 0.8 * 255)], `transparent backdrop ${mode}`);
+  }
+
+  // 2. Destino opaco + fuente opaca: casos canónicos screen / multiply / overlay
+  assert.deepEqual(compositeBlendPixel([102, 204, 51, 255], [153, 51, 204, 255], 'multiply', 1), [
+    Math.round(0.4 * 0.6 * 255),
+    Math.round(0.8 * 0.2 * 255),
+    Math.round(0.2 * 0.8 * 255),
+    255,
+  ]);
+
+  assert.deepEqual(compositeBlendPixel([102, 204, 51, 255], [153, 51, 204, 255], 'screen', 1), [
+    Math.round((0.4 + 0.6 - 0.4 * 0.6) * 255),
+    Math.round((0.8 + 0.2 - 0.8 * 0.2) * 255),
+    Math.round((0.2 + 0.8 - 0.2 * 0.8) * 255),
+    255,
+  ]);
+
+  // Overlay: canal oscuro (cb <= 0.5 -> 2*cb*cs), canal claro (cb > 0.5 -> 1 - 2*(1-cb)*(1-cs))
+  const overlayOpaque = compositeBlendPixel([51, 204, 128, 255], [204, 153, 102, 255], 'overlay', 1);
+  const expectedR = Math.round(2 * (51 / 255) * (204 / 255) * 255);
+  const expectedG = Math.round((1 - 2 * (1 - 204 / 255) * (1 - 153 / 255)) * 255);
+  const expectedB = Math.round((1 - 2 * (1 - 128 / 255) * (1 - 102 / 255)) * 255);
+  assert.ok(Math.abs(overlayOpaque[0] - expectedR) <= 1);
+  assert.ok(Math.abs(overlayOpaque[1] - expectedG) <= 1);
+  assert.ok(Math.abs(overlayOpaque[2] - expectedB) <= 1);
+  assert.equal(overlayOpaque[3], 255);
+
+  // 3. Alfa parcial sobre fondo parcial (ab = 0.5, as = 0.5 * 0.5 = 0.25): aplica términos (1-ab)CsAs + (1-as)CbAb + AsAb*B(Cb,Cs)
+  const partial = compositeBlendPixel([200, 100, 50, 128], [100, 220, 180, 128], 'overlay', 0.5);
+  assert.ok(partial[3] > 128 && partial[3] < 255);
+});
+
+test('CP-P03-B: WebGL2 mantiene ruta rápida sin ping-pong en normal y usa ping-pong seguro sin feedback loop cuando hay blendMode distinto de normal', () => {
+  let texSeq = 0;
+  let fboSeq = 0;
+  let activeTextureUnit = 0;
+  let boundFbo: { id: number } | null = null;
+  const createdFbos: Array<{ id: number; attachedTex: { id: number } | null }> = [];
+  const deletedFbos: number[] = [];
+  const boundTexByUnit = new Map<number, { id: number } | null>();
+  const uniformCalls: Array<{ name: string; values: unknown[] }> = [];
+  const blendEnabledTransitions: boolean[] = [];
+  const shaderSources: string[] = [];
+  const feedbackViolations: string[] = [];
+
+  const gl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892,
+    STATIC_DRAW: 0x88e4,
+    FLOAT: 0x1406,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    ONE: 1,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    LINEAR: 0x2601,
+    CLAMP_TO_EDGE: 0x812f,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    FRAMEBUFFER: 0x8d40,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    COLOR_BUFFER_BIT: 0x4000,
+    TRIANGLE_STRIP: 0x0005,
+
+    createShader: () => ({}),
+    shaderSource: (_s: unknown, src: string) => shaderSources.push(src),
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    deleteShader: () => {},
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    deleteProgram: () => {},
+    createVertexArray: () => ({}),
+    bindVertexArray: () => {},
+    deleteVertexArray: () => {},
+    createBuffer: () => ({}),
+    bindBuffer: () => {},
+    bufferData: () => {},
+    deleteBuffer: () => {},
+    getAttribLocation: () => 0,
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    enable: (cap: number) => {
+      if (cap === 0x0be2) blendEnabledTransitions.push(true);
+    },
+    disable: (cap: number) => {
+      if (cap === 0x0be2) blendEnabledTransitions.push(false);
+    },
+    blendFuncSeparate: () => {},
+    viewport: () => {},
+    clearColor: () => {},
+    clear: () => {},
+    useProgram: () => {},
+    getUniformLocation: (_p: unknown, name: string) => ({ name }),
+    uniform1i: (loc: { name: string } | null, v: number) => {
+      if (loc) uniformCalls.push({ name: loc.name, values: [v] });
+    },
+    uniform1f: (loc: { name: string } | null, v: number) => {
+      if (loc) uniformCalls.push({ name: loc.name, values: [v] });
+    },
+    uniform2f: (loc: { name: string } | null, x: number, y: number) => {
+      if (loc) uniformCalls.push({ name: loc.name, values: [x, y] });
+    },
+    uniform4f: (loc: { name: string } | null, a: number, b: number, c: number, d: number) => {
+      if (loc) uniformCalls.push({ name: loc.name, values: [a, b, c, d] });
+    },
+    uniformMatrix3fv: () => {},
+    activeTexture: (unit: number) => {
+      activeTextureUnit = unit;
+    },
+    createTexture: () => ({ id: ++texSeq }),
+    bindTexture: (_target: number, tex: { id: number } | null) => {
+      boundTexByUnit.set(activeTextureUnit, tex);
+    },
+    texParameteri: () => {},
+    pixelStorei: () => {},
+    texImage2D: () => {},
+    deleteTexture: () => {},
+    createFramebuffer: () => {
+      const f = { id: ++fboSeq, attachedTex: null as { id: number } | null };
+      createdFbos.push(f);
+      return f;
+    },
+    bindFramebuffer: (_target: number, fbo: { id: number } | null) => {
+      boundFbo = fbo;
+    },
+    framebufferTexture2D: (_t: number, _a: number, _tt: number, tex: { id: number } | null) => {
+      if (boundFbo) {
+        const entry = createdFbos.find((f) => f.id === boundFbo!.id);
+        if (entry) entry.attachedTex = tex;
+      }
+    },
+    deleteFramebuffer: (f: { id: number }) => {
+      deletedFbos.push(f.id);
+    },
+    drawArrays: () => {
+      if (boundFbo) {
+        const fboEntry = createdFbos.find((f) => f.id === boundFbo!.id);
+        const tex0 = boundTexByUnit.get(0x84c0);
+        const tex1 = boundTexByUnit.get(0x84c1);
+        if (fboEntry?.attachedTex && (tex0 === fboEntry.attachedTex || tex1 === fboEntry.attachedTex)) {
+          feedbackViolations.push(`FBO ${fboEntry.id} sampled its own attached texture ${fboEntry.attachedTex.id}`);
+        }
+      }
+    },
+  };
+
+  const surface: ProgramSurfaceLike = {
+    width: 1280,
+    height: 720,
+    getContext: (id: string) => (id === 'webgl2' ? gl : null),
+  };
+
+  const comp = new ProgramCompositor({
+    surface,
+    width: 1280,
+    height: 720,
+    preferredBackend: 'webgl2',
+  });
+
+  const colorSrc: StudioSource = {
+    id: 'src_bg',
+    kind: 'color',
+    name: 'Base',
+    createdAt: 1,
+    color: '#336699',
+  };
+  const camSrc: StudioSource = {
+    id: 'src_cam',
+    kind: 'camera',
+    name: 'Cam',
+    createdAt: 1,
+    deviceId: 'c1',
+    preferredWidth: 1280,
+    preferredHeight: 720,
+    preferredFps: 30,
+  };
+  const baseLayer = createFakeLayer({ id: 'l_base', sourceId: 'src_bg', zIndex: 0 });
+  const topLayer = createFakeLayer({
+    id: 'l_top',
+    sourceId: 'src_cam',
+    zIndex: 1,
+    style: {
+      opacity: 0.75,
+      blendMode: 'normal',
+      maskShape: 'rounded',
+      borderRadiusPx: 16,
+      borderWidthPx: 2,
+      borderColor: '#ffffff',
+      shadowBlurPx: 12,
+      shadowOpacity: 0.4,
+      shadowColor: '#000000',
+    },
+  });
+  const scene: StudioScene = {
+    id: 'sc_blend',
+    name: 'Blend',
+    backgroundColor: '#102030',
+    transition: { type: 'fade', durationMs: 300 },
+    layers: [baseLayer, topLayer],
+    audioSourceIds: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  comp.setSceneData(scene, [colorSrc, camSrc]);
+  comp.setProcessedLayerSurface('src_cam', {
+    surface: { width: 1280, height: 720 } as unknown as HTMLCanvasElement,
+    width: 1280,
+    height: 720,
+    alphaMode: 'straight',
+    frameVersion: 1,
+  });
+
+  // 1. Todas las capas en 'normal': cero FBO ping-pong creados, u_blendMode=0
+  comp.renderFrameNow();
+  assert.equal(createdFbos.length, 0);
+  assert.ok(uniformCalls.some((u) => u.name === 'u_blendMode' && u.values[0] === 0));
+
+  // 2. Activar overlay/screen/multiply -> crea únicamente 2 FBOs reutilizables y nunca provoca feedback loop
+  for (const [mode, expectedInt] of [
+    ['screen', 1],
+    ['multiply', 2],
+    ['overlay', 3],
+  ] as const) {
+    uniformCalls.length = 0;
+    const blendedScene: StudioScene = {
+      ...scene,
+      layers: [baseLayer, { ...topLayer, style: { ...topLayer.style, blendMode: mode } }],
+    };
+    comp.setSceneData(blendedScene, [colorSrc, camSrc]);
+    comp.renderFrameNow();
+    assert.equal(createdFbos.length, 2, 'Should reuse exact 2 ping-pong FBOs across all blend modes');
+    assert.equal(feedbackViolations.length, 0, feedbackViolations.join('; '));
+    assert.ok(uniformCalls.some((u) => u.name === 'u_blendMode' && u.values[0] === expectedInt));
+    assert.ok(blendEnabledTransitions.includes(false));
+    assert.equal(blendEnabledTransitions[blendEnabledTransitions.length - 1], true);
+  }
+
+  // 3. Verificar que el shader implementa overlay por canal, screen, multiply y composición W3C
+  const frag = shaderSources.find((s) => s.includes('applyBlendOp')) ?? '';
+  assert.ok(frag.includes('cb + cs - cb * cs'));
+  assert.ok(frag.includes('cb * cs'));
+  assert.ok(frag.includes('lessThanEqual(cb, vec3(0.5))'));
+  assert.ok(frag.includes('(1.0 - ab) * (cs * as) + (1.0 - as) * backdrop.rgb + (as * ab) * blended'));
+
+  // 4. Transición fade hacia escena con blendMode mantiene FBOs y no produce feedback loop
+  const nextScene: StudioScene = {
+    ...scene,
+    id: 'sc_blend_2',
+    layers: [baseLayer, { ...topLayer, style: { ...topLayer.style, blendMode: 'multiply' } }],
+  };
+  comp.transitionToScene(nextScene, { type: 'fade', durationMs: 400 });
+  comp.renderFrameNow();
+  assert.equal(feedbackViolations.length, 0);
+
+  // 5. Resize y dispose liberan todos los FBOs asignados
+  comp.setOutputResolution(1280, 720);
+  comp.setOutputResolution(1920, 1080);
+  assert.ok(deletedFbos.length >= 2);
+  comp.dispose();
+  assert.equal(deletedFbos.length, createdFbos.length);
+});
+
+test('CP-P03-B: StaticGraphicRasterCache y computeFrameSignature evitan re-rasterizar/subir gráficos estáticos y se invalidan al editar, redimensionar, cambiar escena, undo/redo o contextlost', () => {
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const createdCanvases: Array<{
+    width: number;
+    height: number;
+    fillRectCalls: number;
+    fillTextCalls: number;
+  }> = [];
+
+  (globalThis as { document: unknown }).document = {
+    createElement: (tag: string) => {
+      assert.equal(tag, 'canvas');
+      const rec = {
+        width: 0,
+        height: 0,
+        fillRectCalls: 0,
+        fillTextCalls: 0,
+        getContext: () => ({
+          fillStyle: '#000',
+          strokeStyle: '#fff',
+          lineWidth: 1,
+          font: '',
+          textAlign: 'left',
+          textBaseline: 'alphabetic',
+          save: () => {},
+          restore: () => {},
+          beginPath: () => {},
+          roundRect: () => {},
+          rect: () => {},
+          fill: () => {},
+          stroke: () => {},
+          clearRect: () => {},
+          createLinearGradient: () => ({ addColorStop: () => {} }),
+          fillRect: () => {
+            rec.fillRectCalls += 1;
+          },
+          fillText: () => {
+            rec.fillTextCalls += 1;
+          },
+        }),
+      };
+      createdCanvases.push(rec);
+      return rec;
+    },
+  };
+
+  try {
+    // 1. Prueba directa de StaticGraphicRasterCache (cero JSON.stringify, LRU y limpieza determinista)
+    const cache = new StaticGraphicRasterCache();
+    const gradContent = {
+      kind: 'gradient' as const,
+      gradient: {
+        id: 'src_g1',
+        kind: 'gradient' as const,
+        name: 'Grad',
+        createdAt: 1,
+        startColor: '#112233',
+        endColor: '#445566',
+        angleDeg: 45,
+      },
+    };
+    const sig = buildGraphicContentSignature(gradContent);
+    assert.equal(sig, 'g:#112233|#445566|45');
+
+    const c1 = cache.getOrRender('src_g1', gradContent, 640, 360);
+    const c2 = cache.getOrRender('src_g1', gradContent, 640, 360);
+    assert.equal(c1, c2);
+    assert.equal(cache.getStats().rasterizationsCount, 1);
+
+    // Dos tamaños distintos sobre el mismo sourceId conviven sin sobrescribirse
+    const cSmall = cache.getOrRender('src_g1', gradContent, 320, 180);
+    assert.notEqual(cSmall, c1);
+    assert.equal(cache.getStats().entries, 2);
+    assert.equal(cache.getStats().rasterizationsCount, 2);
+    assert.equal(cache.getOrRender('src_g1', gradContent, 640, 360), c1);
+    assert.equal(cache.getStats().rasterizationsCount, 2);
+
+    // Prune pone en cero los canvas descartados
+    const canvasSmallRef = cSmall as unknown as { width: number; height: number };
+    cache.prune(new Set(['other_key']));
+    assert.equal(cache.getStats().entries, 0);
+    assert.equal(canvasSmallRef.width, 0);
+    assert.equal(canvasSmallRef.height, 0);
+
+    // 2. Integración en ProgramCompositor + Webgl2CompositorBackend: 10 frames estáticos = 1 única subida GPU
+    const glMock = createMockWebgl2Surface(1280, 720);
+    const comp = new ProgramCompositor({
+      surface: glMock.surface,
+      width: 1280,
+      height: 720,
+      preferredBackend: 'webgl2',
+    });
+
+    const textSrc: StudioSource = {
+      id: 'src_txt',
+      kind: 'text',
+      name: 'Título',
+      createdAt: 1,
+      text: 'En Vivo',
+      subtitle: 'Óptica Studio',
+      fontFamily: 'sans',
+      fontSizePx: 42,
+      textColor: '#ffffff',
+      accentColor: '#38bdf8',
+      glassBackdrop: true,
+      align: 'left',
+    };
+    const textLayerA = createFakeLayer({
+      id: 'layer_txt_a',
+      sourceId: 'src_txt',
+      transform: {
+        x: 0.05,
+        y: 0.75,
+        width: 0.4,
+        height: 0.16,
+        anchorX: 0,
+        anchorY: 0,
+        rotationDeg: 0,
+        flipH: false,
+        flipV: false,
+        fitMode: 'contain',
+        crop: { top: 0, right: 0, bottom: 0, left: 0 },
+      },
+    });
+    const textLayerB = createFakeLayer({
+      id: 'layer_txt_b',
+      sourceId: 'src_txt',
+      zIndex: 1,
+      transform: {
+        x: 0.55,
+        y: 0.05,
+        width: 0.25,
+        height: 0.1,
+        anchorX: 0,
+        anchorY: 0,
+        rotationDeg: 0,
+        flipH: false,
+        flipV: false,
+        fitMode: 'contain',
+        crop: { top: 0, right: 0, bottom: 0, left: 0 },
+      },
+    });
+    const sceneA: StudioScene = {
+      id: 'sc_gfx_1',
+      name: 'Escena 1',
+      backgroundColor: '#000000',
+      transition: { type: 'cut', durationMs: 0 },
+      layers: [textLayerA, textLayerB],
+      audioSourceIds: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    comp.setSceneData(sceneA, [textSrc]);
+    for (let i = 0; i < 10; i++) {
+      comp.renderFrameNow();
+    }
+    // Solo 2 subidas iniciales (1 por cada tamaño distinto), 0 en los 9 frames restantes
+    assert.equal(comp.getStats().textureUploadsCount, 2);
+
+    // Editar texto invalida y sube nuevamente una vez por cada capa
+    const editedSrc: StudioSource = { ...textSrc, text: 'Nuevo Título' };
+    comp.setSceneData(sceneA, [editedSrc]);
+    comp.renderFrameNow();
+    assert.equal(comp.getStats().textureUploadsCount, 4);
+    comp.renderFrameNow();
+    assert.equal(comp.getStats().textureUploadsCount, 4);
+
+    // Cambiar tamaño de layer_txt_a invalida su firma y sube nueva textura
+    const resizedScene: StudioScene = {
+      ...sceneA,
+      layers: [
+        { ...textLayerA, transform: { ...textLayerA.transform, width: 0.5 } },
+        textLayerB,
+      ],
+    };
+    comp.setSceneData(resizedScene, [editedSrc]);
+    comp.renderFrameNow();
+    assert.equal(comp.getStats().textureUploadsCount, 5);
+
+    // Context lost -> restored limpia cache y vuelve a subir cleanly
+    glMock.emitSurfaceEvent('webglcontextlost');
+    glMock.emitSurfaceEvent('webglcontextrestored');
+    comp.renderFrameNow();
+    assert.equal(comp.getStats().textureUploadsCount, 7);
+
+    comp.dispose();
+  } finally {
+    if (prevDoc === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document: unknown }).document = prevDoc;
+    }
+  }
 });

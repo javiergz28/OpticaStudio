@@ -411,6 +411,46 @@ export function compositeStraightAlphaPixel(
   ];
 }
 
+/**
+ * Composición matemática equivalente a W3C Compositing & Blending Level 1 para
+ * `'normal' | 'screen' | 'multiply' | 'overlay'` sobre entradas RGBA en alfa recto (0..255).
+ * Devuelve RGBA recto cuantizado a 0..255 para verificar paridad exacta entre Canvas2D y WebGL2.
+ */
+export function compositeBlendPixel(
+  dst: [number, number, number, number],
+  src: [number, number, number, number],
+  blendMode: LayerBlendMode,
+  layerOpacity = 1
+): [number, number, number, number] {
+  const as = clamp((src[3] / 255) * clamp(layerOpacity, 0, 1), 0, 1);
+  const ab = clamp(dst[3] / 255, 0, 1);
+  const outA = clamp(as + ab * (1 - as), 0, 1);
+  if (outA <= 0.0001) return [0, 0, 0, 0];
+
+  const blendChannel = (cb: number, cs: number): number => {
+    if (blendMode === 'screen') {
+      return cb + cs - cb * cs;
+    }
+    if (blendMode === 'multiply') {
+      return cb * cs;
+    }
+    if (blendMode === 'overlay') {
+      return cb <= 0.5 ? 2 * cb * cs : 1 - 2 * (1 - cb) * (1 - cs);
+    }
+    return cs;
+  };
+
+  const out: [number, number, number, number] = [0, 0, 0, Math.round(outA * 255)];
+  for (let c = 0; c < 3; c++) {
+    const cs = clamp(src[c] / 255, 0, 1);
+    const cb = clamp(dst[c] / 255, 0, 1);
+    const blended = blendChannel(cb, cs);
+    const pre = (1 - ab) * (as * cs) + (1 - as) * (ab * cb) + as * ab * blended;
+    out[c] = Math.round(clamp((pre / outA) * 255, 0, 255));
+  }
+  return out;
+}
+
 function sdRoundedBoxCpu(px: number, py: number, bx: number, by: number, r: number): number {
   const qx = Math.abs(px) - bx + r;
   const qy = Math.abs(py) - by + r;
@@ -639,18 +679,37 @@ export function traceMaskPathOn2dContext(
 // CACHÉ DE SUPERFICIES GRÁFICAS ESTÁTICAS (EVITA CREAR CANVAS POR FOTOGRAMA)
 // ============================================================================
 
+const MAX_STATIC_GRAPHIC_CACHE_ENTRIES = 64;
+
+export function buildGraphicContentSignature(graphic: RenderableGraphicContent): string {
+  if (graphic.kind === 'color' && graphic.color) {
+    return `c:${graphic.color.color}`;
+  }
+  if (graphic.kind === 'gradient' && graphic.gradient) {
+    const g = graphic.gradient;
+    return `g:${g.startColor}|${g.endColor}|${g.angleDeg}`;
+  }
+  if (graphic.kind === 'text' && graphic.text) {
+    const t = graphic.text;
+    return `t:${t.text}|${t.subtitle ?? ''}|${t.fontFamily}|${t.fontSizePx}|${t.textColor}|${t.accentColor}|${t.glassBackdrop ? 1 : 0}|${t.align}`;
+  }
+  return 'empty';
+}
+
 interface CachedGraphicEntry {
+  resourceKey: string;
   signature: string;
   canvas: HTMLCanvasElement;
   width: number;
   height: number;
 }
 
-class StaticGraphicRasterCache {
+export class StaticGraphicRasterCache {
   private cache = new Map<string, CachedGraphicEntry>();
+  private rasterizationsCount = 0;
 
   getOrRender(
-    sourceId: string,
+    resourceKey: string,
     graphic: RenderableGraphicContent,
     targetW: number,
     targetH: number
@@ -659,10 +718,26 @@ class StaticGraphicRasterCache {
 
     const w = Math.max(16, Math.round(targetW));
     const h = Math.max(16, Math.round(targetH));
-    const signature = `${w}x${h}:${JSON.stringify(graphic)}`;
-    const existing = this.cache.get(sourceId);
+    const cacheKey = `${resourceKey}@${w}x${h}`;
+    const signature = buildGraphicContentSignature(graphic);
+    const existing = this.cache.get(cacheKey);
     if (existing && existing.signature === signature) {
+      // Refrescar posición LRU sin re-rasterizar
+      this.cache.delete(cacheKey);
+      this.cache.set(cacheKey, existing);
       return existing.canvas;
+    }
+
+    if (!existing && this.cache.size >= MAX_STATIC_GRAPHIC_CACHE_ENTRIES) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const evicted = this.cache.get(oldestKey);
+        if (evicted) {
+          evicted.canvas.width = 0;
+          evicted.canvas.height = 0;
+        }
+        this.cache.delete(oldestKey);
+      }
     }
 
     const canvas = existing?.canvas ?? document.createElement('canvas');
@@ -693,7 +768,11 @@ class StaticGraphicRasterCache {
       this.drawProductionTextCard(ctx, graphic.text, w, h);
     }
 
-    this.cache.set(sourceId, { signature, canvas, width: w, height: h });
+    this.rasterizationsCount += 1;
+    if (existing) {
+      this.cache.delete(cacheKey);
+    }
+    this.cache.set(cacheKey, { resourceKey, signature, canvas, width: w, height: h });
     return canvas;
   }
 
@@ -749,15 +828,28 @@ class StaticGraphicRasterCache {
     ctx.restore();
   }
 
+  getStats(): { entries: number; rasterizationsCount: number } {
+    return {
+      entries: this.cache.size,
+      rasterizationsCount: this.rasterizationsCount,
+    };
+  }
+
   prune(activeIds: Set<string>): void {
-    for (const key of this.cache.keys()) {
-      if (!activeIds.has(key)) {
-        this.cache.delete(key);
+    for (const [cacheKey, entry] of this.cache.entries()) {
+      if (!activeIds.has(entry.resourceKey)) {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
+        this.cache.delete(cacheKey);
       }
     }
   }
 
   clear(): void {
+    for (const entry of this.cache.values()) {
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+    }
     this.cache.clear();
   }
 }
@@ -785,6 +877,9 @@ precision highp float;
 in vec2 v_localUv;
 
 uniform sampler2D u_tex;
+uniform sampler2D u_backdropTex;
+uniform vec2 u_viewportSizePx;
+uniform int u_blendMode; // 0=normal, 1=screen, 2=multiply, 3=overlay
 uniform vec4 u_srcUvRect;
 uniform int u_useSolidColor;
 uniform vec4 u_solidColor;
@@ -807,6 +902,40 @@ uniform float u_opacity;
 uniform int u_alphaMode; // 0=straight, 1=premultiplied
 
 out vec4 outColor;
+
+vec3 applyBlendOp(vec3 cb, vec3 cs, int mode) {
+  if (mode == 1) {
+    return cb + cs - cb * cs;
+  }
+  if (mode == 2) {
+    return cb * cs;
+  }
+  if (mode == 3) {
+    vec3 dark = 2.0 * cb * cs;
+    vec3 light = 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+    return mix(light, dark, vec3(lessThanEqual(cb, vec3(0.5))));
+  }
+  return cs;
+}
+
+vec4 composeWithBackdrop(vec3 straightRgb, float straightA) {
+  if (u_blendMode <= 0) {
+    return vec4(clamp(straightRgb, 0.0, 1.0), clamp(straightA, 0.0, 1.0));
+  }
+  vec2 bgUv = gl_FragCoord.xy / max(u_viewportSizePx, vec2(1.0));
+  vec4 backdrop = texture(u_backdropTex, clamp(bgUv, 0.0, 1.0));
+  float as = clamp(straightA, 0.0, 1.0);
+  float ab = clamp(backdrop.a, 0.0, 1.0);
+  if (ab <= 0.0001) {
+    return vec4(clamp(straightRgb, 0.0, 1.0) * as, as);
+  }
+  vec3 cb = clamp(backdrop.rgb / ab, 0.0, 1.0);
+  vec3 cs = clamp(straightRgb, 0.0, 1.0);
+  vec3 blended = applyBlendOp(cb, cs, u_blendMode);
+  float outA = clamp(as + ab * (1.0 - as), 0.0, 1.0);
+  vec3 outPre = (1.0 - ab) * (cs * as) + (1.0 - as) * backdrop.rgb + (as * ab) * blended;
+  return vec4(clamp(outPre, 0.0, 1.0), outA);
+}
 
 float sdRoundedBox(vec2 p, vec2 b, float r) {
   vec2 q = abs(p) - b + vec2(r);
@@ -883,7 +1012,7 @@ void main() {
       : 1.0;
     float shadowA = falloff * interiorGuard * u_shadowColor.a * u_shadowOpacity * u_opacity;
     if (shadowA <= 0.001) discard;
-    outColor = vec4(u_shadowColor.rgb, shadowA);
+    outColor = composeWithBackdrop(u_shadowColor.rgb, shadowA);
     return;
   }
 
@@ -945,17 +1074,22 @@ void main() {
     }
   }
 
-  vec4 finalColor = vec4(texSample.rgb, texSample.a * maskAlpha * u_opacity);
+  float contentA = texSample.a * maskAlpha * u_opacity;
+  vec3 straightRgb = texSample.rgb;
+  float straightA = contentA;
 
   if (u_borderWidthPx > 0.25 && u_borderColor.a > 0.001) {
     float innerEdge = dist + u_borderWidthPx;
     float borderFill = (1.0 - smoothstep(-aa, aa, dist)) * smoothstep(-aa, aa, innerEdge);
     float bAlpha = borderFill * u_borderColor.a * u_opacity;
-    finalColor.rgb = mix(finalColor.rgb, u_borderColor.rgb, bAlpha);
-    finalColor.a = max(finalColor.a, bAlpha);
+    float combinedA = bAlpha + contentA * (1.0 - bAlpha);
+    if (combinedA > 0.0001) {
+      straightRgb = (u_borderColor.rgb * bAlpha + straightRgb * contentA * (1.0 - bAlpha)) / combinedA;
+    }
+    straightA = combinedA;
   }
 
-  outColor = finalColor;
+  outColor = composeWithBackdrop(straightRgb, straightA);
 }
 `;
 
@@ -970,6 +1104,16 @@ void main() {
   vec4 a = texture(u_texA, v_localUv);
   vec4 b = texture(u_texB, v_localUv);
   outColor = mix(a, b, clamp(u_mix, 0.0, 1.0));
+}
+`;
+
+const COPY_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_localUv;
+uniform sampler2D u_tex;
+out vec4 outColor;
+void main() {
+  outColor = texture(u_tex, v_localUv);
 }
 `;
 
@@ -1007,6 +1151,7 @@ function parseCssColorRgba(colorStr: string): [number, number, number, number] {
 }
 
 interface CachedWebglTexture {
+  baseKey: string;
   texture: WebGLTexture;
   signature: string;
   alphaMode: 'straight' | 'premultiplied';
@@ -1019,6 +1164,13 @@ interface FboTarget {
   texture: WebGLTexture;
   width: number;
   height: number;
+}
+
+function mapBlendModeToShaderInt(blendMode: LayerBlendMode): number {
+  if (blendMode === 'screen') return 1;
+  if (blendMode === 'multiply') return 2;
+  if (blendMode === 'overlay') return 3;
+  return 0;
 }
 
 export class Webgl2CompositorBackend implements CompositorRenderBackend {
@@ -1034,8 +1186,12 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
   private vbo: WebGLBuffer | null = null;
   private layerProgram: WebGLProgram | null = null;
   private fadeProgram: WebGLProgram | null = null;
+  private copyProgram: WebGLProgram | null = null;
   private layerUniforms: {
     u_tex: WebGLUniformLocation | null;
+    u_backdropTex: WebGLUniformLocation | null;
+    u_viewportSizePx: WebGLUniformLocation | null;
+    u_blendMode: WebGLUniformLocation | null;
     u_matrix: WebGLUniformLocation | null;
     u_srcUvRect: WebGLUniformLocation | null;
     u_useSolidColor: WebGLUniformLocation | null;
@@ -1064,6 +1220,10 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     u_texB: WebGLUniformLocation | null;
     u_mix: WebGLUniformLocation | null;
   } | null = null;
+  private copyUniforms: {
+    u_matrix: WebGLUniformLocation | null;
+    u_tex: WebGLUniformLocation | null;
+  } | null = null;
   private readonly matrixScratch = new Float32Array(9);
   private readonly fadeFullQuadMatrix = new Float32Array([2, 0, 0, 0, 2, 0, -1, -1, 1]);
 
@@ -1071,6 +1231,8 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
   private staticGraphicCache = new StaticGraphicRasterCache();
   private fboA: FboTarget | null = null;
   private fboB: FboTarget | null = null;
+  private blendFbo0: FboTarget | null = null;
+  private blendFbo1: FboTarget | null = null;
   private textureUploadsCount = 0;
 
   private lostListener: ((e?: unknown) => void) | null = null;
@@ -1180,14 +1342,19 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
 
     this.layerProgram = this.buildProgram(gl, COMPOSITOR_VERT_SRC, COMPOSITOR_FRAG_SRC);
     this.fadeProgram = this.buildProgram(gl, COMPOSITOR_VERT_SRC, BLEND_TRANSITION_FRAG_SRC);
-    if (!this.layerProgram || !this.fadeProgram) {
+    this.copyProgram = this.buildProgram(gl, COMPOSITOR_VERT_SRC, COPY_FRAG_SRC);
+    if (!this.layerProgram || !this.fadeProgram || !this.copyProgram) {
       this.layerUniforms = null;
       this.fadeUniforms = null;
+      this.copyUniforms = null;
       return false;
     }
 
     this.layerUniforms = {
       u_tex: gl.getUniformLocation(this.layerProgram, 'u_tex'),
+      u_backdropTex: gl.getUniformLocation(this.layerProgram, 'u_backdropTex'),
+      u_viewportSizePx: gl.getUniformLocation(this.layerProgram, 'u_viewportSizePx'),
+      u_blendMode: gl.getUniformLocation(this.layerProgram, 'u_blendMode'),
       u_matrix: gl.getUniformLocation(this.layerProgram, 'u_matrix'),
       u_srcUvRect: gl.getUniformLocation(this.layerProgram, 'u_srcUvRect'),
       u_useSolidColor: gl.getUniformLocation(this.layerProgram, 'u_useSolidColor'),
@@ -1215,6 +1382,10 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
       u_texA: gl.getUniformLocation(this.fadeProgram, 'u_texA'),
       u_texB: gl.getUniformLocation(this.fadeProgram, 'u_texB'),
       u_mix: gl.getUniformLocation(this.fadeProgram, 'u_mix'),
+    };
+    this.copyUniforms = {
+      u_matrix: gl.getUniformLocation(this.copyProgram, 'u_matrix'),
+      u_tex: gl.getUniformLocation(this.copyProgram, 'u_tex'),
     };
 
     this.vao = gl.createVertexArray();
@@ -1251,10 +1422,12 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     this.releaseFbos();
   }
 
-  private ensureFbo(slot: 'a' | 'b'): FboTarget | null {
+  private createOrEnsureFboSlot(
+    current: FboTarget | null,
+    assign: (next: FboTarget | null) => void
+  ): FboTarget | null {
     const gl = this.gl;
     if (!gl || this.contextLost) return null;
-    const current = slot === 'a' ? this.fboA : this.fboB;
     if (current && current.width === this.width && current.height === this.height) {
       return current;
     }
@@ -1262,11 +1435,16 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     if (current) {
       gl.deleteFramebuffer(current.fbo);
       gl.deleteTexture(current.texture);
+      assign(null);
     }
 
     const texture = gl.createTexture();
     const fbo = gl.createFramebuffer();
-    if (!texture || !fbo) return null;
+    if (!texture || !fbo) {
+      if (texture) gl.deleteTexture(texture);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      return null;
+    }
 
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.width, this.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -1280,31 +1458,59 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     const created: FboTarget = { fbo, texture, width: this.width, height: this.height };
-    if (slot === 'a') this.fboA = created;
-    else this.fboB = created;
+    assign(created);
     return created;
   }
 
-  private releaseFbos(): void {
+  private ensureFbo(slot: 'a' | 'b' | 'blend0' | 'blend1'): FboTarget | null {
+    if (slot === 'a') {
+      return this.createOrEnsureFboSlot(this.fboA, (next) => {
+        this.fboA = next;
+      });
+    }
+    if (slot === 'b') {
+      return this.createOrEnsureFboSlot(this.fboB, (next) => {
+        this.fboB = next;
+      });
+    }
+    if (slot === 'blend0') {
+      return this.createOrEnsureFboSlot(this.blendFbo0, (next) => {
+        this.blendFbo0 = next;
+      });
+    }
+    return this.createOrEnsureFboSlot(this.blendFbo1, (next) => {
+      this.blendFbo1 = next;
+    });
+  }
+
+  private releaseFboSlot(current: FboTarget | null, clear: () => void): void {
     const gl = this.gl;
-    if (!gl) return;
-    if (this.fboA) {
-      gl.deleteFramebuffer(this.fboA.fbo);
-      gl.deleteTexture(this.fboA.texture);
+    if (gl && current) {
+      gl.deleteFramebuffer(current.fbo);
+      gl.deleteTexture(current.texture);
+    }
+    clear();
+  }
+
+  private releaseFbos(): void {
+    this.releaseFboSlot(this.fboA, () => {
       this.fboA = null;
-    }
-    if (this.fboB) {
-      gl.deleteFramebuffer(this.fboB.fbo);
-      gl.deleteTexture(this.fboB.texture);
+    });
+    this.releaseFboSlot(this.fboB, () => {
       this.fboB = null;
-    }
+    });
+    this.releaseFboSlot(this.blendFbo0, () => {
+      this.blendFbo0 = null;
+    });
+    this.releaseFboSlot(this.blendFbo1, () => {
+      this.blendFbo1 = null;
+    });
   }
 
   renderScene(plan: SceneRenderPlan): void {
     const gl = this.gl;
     if (!gl || this.contextLost || !this.layerProgram || !this.vao) return;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.drawPlanIntoBoundTarget(plan);
+    this.drawPlanIntoTargetFbo(plan, null);
   }
 
   renderFadeTransition(
@@ -1322,14 +1528,12 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
       return;
     }
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.fbo);
-    this.drawPlanIntoBoundTarget(outgoingPlan);
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targetB.fbo);
-    this.drawPlanIntoBoundTarget(incomingPlan);
+    this.drawPlanIntoTargetFbo(outgoingPlan, targetA.fbo);
+    this.drawPlanIntoTargetFbo(incomingPlan, targetB.fbo);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.width, this.height);
+    gl.disable?.(gl.BLEND);
     gl.useProgram(this.fadeProgram);
     gl.bindVertexArray(this.vao);
 
@@ -1348,66 +1552,288 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
       gl.uniform1f(fUniforms.u_mix, clamp(alphaIncoming, 0, 1));
     }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
-  private drawPlanIntoBoundTarget(plan: SceneRenderPlan): void {
+  private blitTextureToTargetFbo(
+    srcTexture: WebGLTexture,
+    targetFbo: WebGLFramebuffer | null,
+    viewportW: number,
+    viewportH: number
+  ): void {
+    const gl = this.gl;
+    if (!gl || !this.copyProgram || !this.copyUniforms || !this.vao) return;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+    gl.viewport(0, 0, viewportW, viewportH);
+    gl.disable?.(gl.BLEND);
+    gl.useProgram(this.copyProgram);
+    gl.bindVertexArray(this.vao);
+    gl.uniformMatrix3fv(this.copyUniforms.u_matrix, false, this.fadeFullQuadMatrix);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+    gl.uniform1i(this.copyUniforms.u_tex, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private prepareCommandSurfaceAndTexture(
+    cmd: LayerRenderCommand
+  ): {
+    solidRgba: [number, number, number, number] | null;
+    tex: WebGLTexture | null;
+    uploadSource: TexImageSourceLike | null;
+  } {
+    if (cmd.unavailableFallbackMode === 'neutral-placeholder') {
+      return { solidRgba: [0.06, 0.08, 0.12, 0.88], tex: null, uploadSource: null };
+    }
+
+    if (!cmd.surface && cmd.graphic?.kind === 'color' && cmd.graphic.color) {
+      return {
+        solidRgba: parseCssColorRgba(cmd.graphic.color.color),
+        tex: null,
+        uploadSource: null,
+      };
+    }
+
+    const baseKey = cmd.textureCacheKey ?? cmd.sourceId;
+    let uploadSource: TexImageSourceLike | null = cmd.surface;
+    let texKey = baseKey;
+
+    if (!uploadSource && cmd.graphic) {
+      const rw = Math.max(16, Math.round(cmd.geometry.layerBox.width));
+      const rh = Math.max(16, Math.round(cmd.geometry.layerBox.height));
+      uploadSource = this.staticGraphicCache.getOrRender(baseKey, cmd.graphic, rw, rh);
+      texKey = `${baseKey}@${rw}x${rh}`;
+    }
+
+    if (!uploadSource) {
+      return { solidRgba: null, tex: null, uploadSource: null };
+    }
+
+    const tex = this.getOrUploadTexture(
+      texKey,
+      baseKey,
+      uploadSource,
+      cmd.frameSignature,
+      cmd.alphaMode
+    );
+    if (!tex) {
+      return { solidRgba: null, tex: null, uploadSource: null };
+    }
+    return { solidRgba: null, tex, uploadSource };
+  }
+
+  private drawLayerPass(
+    cmd: LayerRenderCommand,
+    prepared: {
+      solidRgba: [number, number, number, number] | null;
+      tex: WebGLTexture | null;
+      uploadSource: TexImageSourceLike | null;
+    },
+    backdropTex: WebGLTexture | null,
+    viewportW: number,
+    viewportH: number
+  ): void {
     const gl = this.gl!;
     const prog = this.layerProgram!;
+    const u = this.layerUniforms;
+    const hasShadow = cmd.geometry.shadowBlurPx > 0.25 && cmd.style.shadowOpacity > 0.005;
+    const blendInt = mapBlendModeToShaderInt(cmd.blendMode);
 
-    gl.viewport(0, 0, plan.outputWidth, plan.outputHeight);
-    const [br, bg, bb, ba] = parseCssColorRgba(plan.backgroundColor);
-    gl.clearColor(br, bg, bb, ba);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    const setBackdropUniforms = (modeInt: number) => {
+      if (!u) return;
+      gl.uniform1i(u.u_blendMode, modeInt);
+      gl.uniform2f(u.u_viewportSizePx, viewportW, viewportH);
+      if (modeInt > 0 && backdropTex) {
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, backdropTex);
+        gl.uniform1i(u.u_backdropTex, 1);
+      }
+    };
 
     gl.useProgram(prog);
     gl.bindVertexArray(this.vao);
+    setBackdropUniforms(blendInt);
 
-    for (const cmd of plan.layers) {
-      const hasShadow =
-        cmd.geometry.shadowBlurPx > 0.25 && cmd.style.shadowOpacity > 0.005;
+    if (prepared.solidRgba) {
+      if (hasShadow) this.drawShadowQuad(cmd);
+      this.drawSolidQuad(cmd, prepared.solidRgba);
+      return;
+    }
 
-      if (cmd.unavailableFallbackMode === 'neutral-placeholder') {
-        if (hasShadow) this.drawShadowQuad(cmd);
-        this.drawSolidQuad(cmd, [0.06, 0.08, 0.12, 0.88]);
-        continue;
-      }
-
-      let uploadSource: TexImageSourceLike | null = cmd.surface;
-      if (!uploadSource && cmd.graphic) {
-        if (cmd.graphic.kind === 'color' && cmd.graphic.color) {
-          if (hasShadow) this.drawShadowQuad(cmd);
-          this.drawSolidQuad(cmd, parseCssColorRgba(cmd.graphic.color.color));
-          continue;
-        }
-        uploadSource = this.staticGraphicCache.getOrRender(
-          cmd.sourceId,
-          cmd.graphic,
-          cmd.geometry.layerBox.width,
-          cmd.geometry.layerBox.height
-        );
-      }
-
-      if (!uploadSource) continue;
-
-      const texKey = cmd.textureCacheKey ?? cmd.sourceId;
-      const tex = this.getOrUploadTexture(texKey, uploadSource, cmd.frameSignature, cmd.alphaMode);
-      if (!tex) continue;
-
-      if (hasShadow) {
-        this.drawShadowQuad(cmd);
-      }
-      this.drawTexturedLayerQuad(cmd, tex, uploadSource);
+    if (prepared.tex && prepared.uploadSource) {
+      if (hasShadow) this.drawShadowQuad(cmd);
+      this.drawTexturedLayerQuad(cmd, prepared.tex, prepared.uploadSource);
     }
   }
 
+  private drawPlanIntoTargetFbo(
+    plan: SceneRenderPlan,
+    targetFbo: WebGLFramebuffer | null
+  ): void {
+    const gl = this.gl!;
+    const prog = this.layerProgram!;
+    const hasNonNormalBlend = plan.layers.some((l) => l.blendMode !== 'normal');
+
+    const [br, bg, bb, ba] = parseCssColorRgba(plan.backgroundColor);
+
+    if (!hasNonNormalBlend) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+      gl.viewport(0, 0, plan.outputWidth, plan.outputHeight);
+      gl.clearColor(br * ba, bg * ba, bb * ba, ba);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(prog);
+      gl.bindVertexArray(this.vao);
+      if (this.layerUniforms) {
+        gl.uniform1i(this.layerUniforms.u_blendMode, 0);
+        gl.uniform2f(this.layerUniforms.u_viewportSizePx, plan.outputWidth, plan.outputHeight);
+      }
+
+      for (const cmd of plan.layers) {
+        const prepared = this.prepareCommandSurfaceAndTexture(cmd);
+        if (!prepared.solidRgba && !prepared.tex) continue;
+        this.drawLayerPass(cmd, prepared, null, plan.outputWidth, plan.outputHeight);
+      }
+      return;
+    }
+
+    const pingA = this.ensureFbo('blend0');
+    const pingB = this.ensureFbo('blend1');
+    if (!pingA || !pingB) {
+      // Fallback directo si el driver no pudo crear FBOs de mezcla
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+      gl.viewport(0, 0, plan.outputWidth, plan.outputHeight);
+      gl.clearColor(br * ba, bg * ba, bb * ba, ba);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      for (const cmd of plan.layers) {
+        const prepared = this.prepareCommandSurfaceAndTexture(cmd);
+        if (!prepared.solidRgba && !prepared.tex) continue;
+        this.drawLayerPass(cmd, prepared, null, plan.outputWidth, plan.outputHeight);
+      }
+      return;
+    }
+
+    let readTarget = pingA;
+    let writeTarget = pingB;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, readTarget.fbo);
+    gl.viewport(0, 0, plan.outputWidth, plan.outputHeight);
+    gl.clearColor(br * ba, bg * ba, bb * ba, ba);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    for (const cmd of plan.layers) {
+      const prepared = this.prepareCommandSurfaceAndTexture(cmd);
+      if (!prepared.solidRgba && !prepared.tex) continue;
+
+      if (cmd.blendMode === 'normal') {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, readTarget.fbo);
+        gl.viewport(0, 0, plan.outputWidth, plan.outputHeight);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.enable(gl.BLEND);
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        this.drawLayerPass(cmd, prepared, null, plan.outputWidth, plan.outputHeight);
+        continue;
+      }
+
+      const hasShadow = cmd.geometry.shadowBlurPx > 0.25 && cmd.style.shadowOpacity > 0.005;
+
+      // Sombra primero (si existe) usando ping-pong para no muestrear el FBO de escritura
+      if (hasShadow) {
+        this.blitTextureToTargetFbo(
+          readTarget.texture,
+          writeTarget.fbo,
+          plan.outputWidth,
+          plan.outputHeight
+        );
+        gl.bindFramebuffer(gl.FRAMEBUFFER, writeTarget.fbo);
+        gl.viewport(0, 0, plan.outputWidth, plan.outputHeight);
+        gl.disable?.(gl.BLEND);
+        gl.useProgram(prog);
+        gl.bindVertexArray(this.vao);
+        if (this.layerUniforms) {
+          gl.uniform1i(this.layerUniforms.u_blendMode, mapBlendModeToShaderInt(cmd.blendMode));
+          gl.uniform2f(this.layerUniforms.u_viewportSizePx, plan.outputWidth, plan.outputHeight);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, readTarget.texture);
+          gl.uniform1i(this.layerUniforms.u_backdropTex, 1);
+        }
+        this.drawShadowQuad(cmd);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        const tmp = readTarget;
+        readTarget = writeTarget;
+        writeTarget = tmp;
+      }
+
+      // Contenido de capa: copiar backdrop actual a writeTarget, leer desde readTarget
+      this.blitTextureToTargetFbo(
+        readTarget.texture,
+        writeTarget.fbo,
+        plan.outputWidth,
+        plan.outputHeight
+      );
+      gl.bindFramebuffer(gl.FRAMEBUFFER, writeTarget.fbo);
+      gl.viewport(0, 0, plan.outputWidth, plan.outputHeight);
+      gl.disable?.(gl.BLEND);
+      gl.useProgram(prog);
+      gl.bindVertexArray(this.vao);
+      if (this.layerUniforms) {
+        gl.uniform1i(this.layerUniforms.u_blendMode, mapBlendModeToShaderInt(cmd.blendMode));
+        gl.uniform2f(this.layerUniforms.u_viewportSizePx, plan.outputWidth, plan.outputHeight);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, readTarget.texture);
+        gl.uniform1i(this.layerUniforms.u_backdropTex, 1);
+      }
+      if (prepared.solidRgba) {
+        this.drawSolidQuad(cmd, prepared.solidRgba);
+      } else if (prepared.tex && prepared.uploadSource) {
+        this.drawTexturedLayerQuad(cmd, prepared.tex, prepared.uploadSource);
+      }
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0);
+
+      const tmp = readTarget;
+      readTarget = writeTarget;
+      writeTarget = tmp;
+    }
+
+    // Volcar resultado compuesto final al FBO destino (null = ProgramCanvas, o targetA/targetB en fade)
+    this.blitTextureToTargetFbo(
+      readTarget.texture,
+      targetFbo,
+      plan.outputWidth,
+      plan.outputHeight
+    );
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
   private getOrUploadTexture(
-    sourceId: string,
+    texKey: string,
+    baseKey: string,
     surface: TexImageSourceLike,
     signature: string,
     alphaMode: 'straight' | 'premultiplied'
   ): WebGLTexture | null {
     const gl = this.gl!;
-    let cached = this.sourceTextures.get(sourceId);
+    let cached = this.sourceTextures.get(texKey);
     if (!cached) {
       const tex = gl.createTexture();
       if (!tex) return null;
@@ -1416,8 +1842,8 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      cached = { texture: tex, signature: '', alphaMode, width: 0, height: 0 };
-      this.sourceTextures.set(sourceId, cached);
+      cached = { baseKey, texture: tex, signature: '', alphaMode, width: 0, height: 0 };
+      this.sourceTextures.set(texKey, cached);
     }
 
     if (cached.signature !== signature || cached.alphaMode !== alphaMode) {
@@ -1603,7 +2029,7 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
   pruneUnusedSources(activeSourceIds: Set<string>): void {
     const gl = this.gl;
     for (const [id, item] of this.sourceTextures.entries()) {
-      if (!activeSourceIds.has(id)) {
+      if (!activeSourceIds.has(item.baseKey) && !activeSourceIds.has(id)) {
         if (gl && !this.contextLost) {
           gl.deleteTexture(item.texture);
         }
@@ -1621,6 +2047,11 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
       }
     }
     this.sourceTextures.clear();
+    this.staticGraphicCache.clear();
+  }
+
+  getStaticGraphicCacheStats(): { entries: number; rasterizationsCount: number } {
+    return this.staticGraphicCache.getStats();
   }
 
   getStats(): { textureUploadsCount: number; cachedTexturesCount: number } {
@@ -1642,7 +2073,14 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
       if (this.vbo) gl.deleteBuffer(this.vbo);
       if (this.layerProgram) gl.deleteProgram(this.layerProgram);
       if (this.fadeProgram) gl.deleteProgram(this.fadeProgram);
+      if (this.copyProgram) gl.deleteProgram(this.copyProgram);
     }
+    this.layerProgram = null;
+    this.fadeProgram = null;
+    this.copyProgram = null;
+    this.layerUniforms = null;
+    this.fadeUniforms = null;
+    this.copyUniforms = null;
     this.gl = null;
     this.surface = null;
   }
@@ -1840,7 +2278,7 @@ export class Canvas2dCompositorBackend implements CompositorRenderBackend {
       targetCtx.fillRect(0, 0, layerBox.width, layerBox.height);
     } else if (cmd.graphic) {
       const renderedGraphic = this.staticGraphicCache.getOrRender(
-        cmd.sourceId,
+        cmd.textureCacheKey ?? cmd.sourceId,
         cmd.graphic,
         layerBox.width,
         layerBox.height
@@ -1881,6 +2319,7 @@ export class Canvas2dCompositorBackend implements CompositorRenderBackend {
     ctx.save();
     ctx.globalAlpha = alphaMultiplier;
     ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect?.(0, 0, plan.outputWidth, plan.outputHeight);
     ctx.fillStyle = plan.backgroundColor;
     ctx.fillRect(0, 0, plan.outputWidth, plan.outputHeight);
     ctx.restore();
@@ -2014,6 +2453,10 @@ export class Canvas2dCompositorBackend implements CompositorRenderBackend {
 
   invalidateAllTextures(): void {
     this.staticGraphicCache.clear();
+  }
+
+  getStaticGraphicCacheStats(): { entries: number; rasterizationsCount: number } {
+    return this.staticGraphicCache.getStats();
   }
 
   getStats(): { textureUploadsCount: number; cachedTexturesCount: number } {
@@ -2525,15 +2968,20 @@ export class ProgramCompositor {
       let fallbackMode: 'none' | 'neutral-placeholder' = 'none';
       let appliedDiag: LayerDiagnosticItem['appliedFallback'] = 'none';
 
+      let availabilitySignature: string | null = null;
       if (availability.ready) {
-        const frameSig = this.computeFrameSignature(source, availability.surface, processed);
+        availabilitySignature = this.computeFrameSignature(
+          source,
+          availability.surface,
+          processed
+        );
         if (availability.surface) {
           this.lastAvailableFrames.set(textureCacheKey, {
             surface: availability.surface,
             width,
             height,
             capturedAt: timestamp,
-            signature: frameSig,
+            signature: availabilitySignature,
           });
         }
       } else {
@@ -2592,7 +3040,11 @@ export class ProgramCompositor {
       const frameSignature =
         fallbackMode === 'neutral-placeholder'
           ? 'placeholder'
-          : this.computeFrameSignature(source, finalSurface, processed);
+          : (availabilitySignature &&
+              source.kind !== 'gradient' &&
+              source.kind !== 'text'
+              ? availabilitySignature
+              : this.computeFrameSignature(source, finalSurface, processed, geometry.layerBox));
 
       commands.push({
         layerId: layer.id,
@@ -2639,13 +3091,24 @@ export class ProgramCompositor {
   private computeFrameSignature(
     source: StudioSource,
     surface: TexImageSourceLike | null,
-    processed?: ProcessedLayerSurface
+    processed?: ProcessedLayerSurface,
+    layerBox?: { width: number; height: number }
   ): string {
     if (processed?.frameVersion !== undefined) {
       return `proc_${processed.frameVersion}`;
     }
-    if (source.kind === 'color' || source.kind === 'gradient' || source.kind === 'text') {
-      return `gfx_${JSON.stringify(source)}`;
+    if (source.kind === 'color') {
+      return `gfx_c_${source.color}`;
+    }
+    if (source.kind === 'gradient') {
+      const w = layerBox ? Math.max(16, Math.round(layerBox.width)) : 0;
+      const h = layerBox ? Math.max(16, Math.round(layerBox.height)) : 0;
+      return `gfx_g_${source.startColor}|${source.endColor}|${source.angleDeg}@${w}x${h}`;
+    }
+    if (source.kind === 'text') {
+      const w = layerBox ? Math.max(16, Math.round(layerBox.width)) : 0;
+      const h = layerBox ? Math.max(16, Math.round(layerBox.height)) : 0;
+      return `gfx_t_${source.text}|${source.subtitle ?? ''}|${source.fontFamily}|${source.fontSizePx}|${source.textColor}|${source.accentColor}|${source.glassBackdrop ? 1 : 0}|${source.align}@${w}x${h}`;
     }
     const videoTracker = this.videoFrameTrackers.get(source.id);
     if (videoTracker && videoTracker.frameSeq > 0) {
