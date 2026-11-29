@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** R2: usuario confirma mejora visual del recorte, pero rechaza fluidez. CP-P02 completo y aprobado físicamente por el usuario en R3; sincronización con AI Studio pendiente antes de CP-P03-A. CP-P03-A no iniciado.
+> **Estado actual:** `CP-P02` cerrado y aprobado físicamente en `R3` (`119/119`). **`CP-P03-A` implementado y verificado en contenedor (`127/127` pruebas, `lint`, `build` y `build-electron.mjs` en verde); pendiente de validación física en macOS ARM64.** `CP-P03-B..E` no iniciados.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -794,12 +794,56 @@ Auditoría realizada directamente sobre los 9 módulos del motor audiovisual ant
 - AI Studio regeneró el lockfile, los iconos y el modo ejecutable del lanzador. Restaurados desde la base aprobada. No aceptar automáticamente esas diferencias en futuras sincronizaciones; revisar cada diff antes de instalar.
 - CP-P02 cerrado. Próximo CP-P03-A: aislamiento de estado por fuente/capa, respetando el alcance del plan maestro y las 119 pruebas existentes. No se ha iniciado su implementación.
 
-### Política permanente de organización y conservación (2026-11-28)
+---
 
-Aprobada expresamente por el usuario y aplicada al proyecto. Las reglas operativas están en AGENTS.md y son obligatorias para ambos asistentes.
-- Un único DEV activo: OpticaStudio-DEV-SHARED, rama dev; main permanece estable. Historial mediante Git.
-- Un único respaldo anterior del perfil en Application Support/OpticaStudio-Backups/Perfil-anterior; ninguna copia suelta en Documentos. Perfil activo y galería intactos. Una sola app instalada.
-- Limpiar temporales al cerrar cada checkpoint; no duplicar dependencias, compilaciones ni directorios de desarrollo. Preservar código no consolidado y evidencia relevante, no borrar datos personales ni vaciar Papelera.
-- Limpieza ejecutada: 6 directorios DEV históricos retirados; 5.326.072 KiB de dependencias y compilaciones regenerables eliminados de esas copias, fuentes históricas conservadas reversiblemente en Papelera. 7 ZIP/parches obsoletos y logs redundantes trasladados a Papelera. Tamaño contabilizado, no equivale necesariamente a espacio físico liberado en APFS.
-- R3 instalada intacta (SHA-256 ca9d2808f8d3fd48096f025d77c88cb9b7187ac202501429d279739eeb3ece0e).
-- CP-P03-A: Google AI Studio interrumpido por cuota después de editar subjectMatte.ts, webglEffects.ts, aiVision.ts y canvasProcessor.ts. Cambios parciales aún en AI Studio; no instalados ni verificados. Antes de continuar recuperar y auditar ese trabajo, sin perderlo por pull o sobrescritura.
+## 15. Registro de Implementación `CP-P03-A` — Contextos independientes de procesamiento audiovisual por fuente y capa (2026-11-29)
+
+### 15.1 Arquitectura de Propiedad y Aislamiento (`ProcessingContextRegistry`)
+
+- **Clave determinista de contexto (`src/engine/processingContext.ts`):**
+  - Por defecto por fuente compartida: `source:<sourceId>` (superficie en `ProgramCompositor` indexada por `sourceId`).
+  - Por capa independiente cuando `layer.overrideSourceProcessing === true`: `layer:<layerId>` (superficie en `ProgramCompositor` indexada por `layerId`, mediante `LayerRenderCommand.textureCacheKey` y `setProcessedLayerSurface`).
+  - Modo `Legacy` aislado en contexto dedicado `'legacy:primary'` (`getLegacyCanvasProcessingContext`, `getLegacyWebglEffectsContext`, `getLegacyAiVisionContext`), garantizando cero regresiones en la ruta estable Legacy y en el arnés `tests/electron/c3-pixels.ts`.
+- **Exclusión estricta de fuentes no procesables (`isEligibleForLayerProcessing`):**
+  - El registro acepta **únicamente** capas cuya fuente es `'camera'` o `'video-file'` visibles en `activeScene` o en `outgoingScene` durante transiciones `fade` activas (`StudioCoordinator.getActiveCompositionScenes()`).
+  - Las fuentes `'screen'`, `'window'`, `'image'`, `'color'`, `'gradient'`, `'text'`, `'microphone'`, `'system-audio'` y `'audio-file'` quedan **estrictamente excluidas** del pipeline de filtros/IA/estabilización (paso directo en `ProgramCompositor` sin contaminación de color, recorte ni estado).
+  - Asimismo, las capas `'camera'` / `'video-file'` sin efectos activos (`needsLayerProcessing(...) === false`, excluyendo indicadores de detección facial que corren aparte) mantienen paso directo sin copia (`passthruRaw`) y liberan el contexto si no tienen consumidores activos.
+
+### 15.2 Archivos Creados y Modificados
+
+- **`src/engine/processingContext.ts`** *(nuevo)*: Implementa `ProcessingContext`, `ProcessingContextRegistry`, deduplicación por fotograma (`computeVideoFrameToken` + `rVfc` sequence) con reprocesamiento inmediato sobre vídeo en pausa ante cambios de configuración, calibración o geometría (`computeProcessingConfigSignature`), seguimiento de identidad de stream (`resolveVideoStreamIdentity`) y poda/disposal completo (`pruneUnusedContexts`, `disposeContext`, `disposeAll`).
+- **`src/utils/canvasProcessor.ts`**: Encapsula el estado completo por contexto en `CanvasProcessingContextState` (lienzos `work`/`raw`/`pixel`/`blur`/`rot`/`stab`/`segSample`/`segMask`/`segFg`/`motionSample`/`effectTempCanvas`, buffers ping-pong `Float32Array` de estabilización, `prevSegMask`, `calibratedBgYCbCr`, `prevMotionBuffer`, `peakingOutImgData` y `bgImageCache` acotado por LRU a `MAX_BG_IMAGE_CACHE_ENTRIES = 16` con `pruneBackgroundImageCache` y `clearBackgroundImageCache`). Cero asignaciones `createElement('canvas')`, `Float32Array` o `createImageData` por fotograma en ruta caliente.
+- **`src/utils/webglEffects.ts`**: Introduce `WebglEffectsContextState` con textura WebGL2 propia por contexto, estado aislado `failed`/`lastErrorMessage`, `recoverWebglEffectsContext`, `disposeWebglEffectsContext` (elimina la textura GPU específica sin destruir el programa compartido), `disposeWebglEffects` y redimensionado monotónico `ensurePipelineCanvasMinSize`.
+- **`src/utils/aiVision.ts`**: Introduce `AiVisionContextState` con `SubjectMatte` independiente por contexto, caché geométrica y de origen aislada, lienzos scratch propios, timestamps monotónicos globales seguros para MediaPipe `runningMode: 'VIDEO'`, recuperación hacia CPU aislada por contexto (`preferCpuSegmenter`) y escalado proporcional `384 / Math.max(srcW, srcH)` en detección facial.
+- **`src/utils/subjectMatte.ts`**: Conserva íntegro el algoritmo R3 (`48×48`, halo de 2 radios, resolución `960×540`, alfa premultiplicado) y añade protección no reentrante (`guidedRefineActive`) documentando el invariante síncrono de los buffers scratch compartidos.
+- **`src/engine/programCompositor.ts`**: Soporta `LayerRenderCommand.textureCacheKey` para que capas duplicadas con `overrideSourceProcessing: true` mantengan texturas GPU independientes en `Webgl2CompositorBackend`, cachea `WebGLUniformLocation` y matrices preasignadas en el compositor, añade `getProcessedLayerSurfaceKeys()`, `pruneProcessedLayerSurfaces()` y `getRequiredTextureCacheKeySet()`.
+- **`src/engine/sceneEngine.ts`**: Fusión profunda de sub-objetos en `updateLayerProcessing` y nuevas operaciones puras `setLayerOverrideProcessing` y `updateSourceSharedProcessing`.
+- **`src/engine/studioCoordinator.ts` y `src/hooks/useStudioEngine.ts`**: Exponen `getActiveCompositionScenes`, `setProcessedLayerSurface`, `pruneProcessedLayerSurfaces`, `updateSourceSharedProcessing`, `updateSceneLayerProcessing`, `setSceneLayerOverrideProcessing` y bus de eventos `ProcessingInvalidationEvent` (`source-stream-changed`, `layer-override-disabled`, `layer-removed`, `source-removed`, `project-reset`, `disposed`) sin detener pistas activas ni recrear `ProgramCanvas`.
+- **`src/App.tsx`**: Sustituye el puente mono-cámara (`getActiveCameraVideoElement` + `setProcessedCameraSurface` + `processedCameraCanvasRef`) en el loop de renderizado por `ProcessingContextRegistry`, enrutando las acciones de Filtros/Efectos/Ajustes/Enfoque/Estabilización/Fondo/Calibración hacia el objetivo activo (`layer.processing` si `overrideSourceProcessing`, o `source.sharedProcessing`), respetando `requestVideoFrameCallback` y limpiando contextos/cachés al desmontar o volver a Legacy.
+- **`tests/processingContext.test.ts`** *(nuevo)*: 8 pruebas deterministas de aislamiento multi-cámara/`video-file`, alternancia de `SubjectMatte` + `refineGuidedAlpha` R3, capas duplicadas compartidas vs `overrideSourceProcessing`, aislamiento y recuperación de fallos AI/WebGL2, exclusión de `screen`/`window`/gráficos/audio, reprocesamiento inmediato sobre vídeo en pausa, poda/disposal LRU `<= 16` y estabilidad de `ProgramCanvas`/pistas vivas en `StudioCoordinator`.
+
+### 15.3 Justificación del Invariante de Buffers Scratch R3 (`subjectMatte.ts`)
+
+- Los buffers scratch de módulo en `refineGuidedAlpha` (`subjectMatte.ts`) son seguros entre contextos múltiples porque:
+  1. Su ejecución es **100 % síncrona y no reentrante** dentro de la llamada a `refineGuidedAlpha` (blindada en tiempo de ejecución mediante `guidedRefineActive`).
+  2. La salida se escribe íntegramente en el parámetro `out` propiedad del invocador antes de retornar; no queda ningún dato retenido en estado global entre invocaciones.
+  3. Las sumas prefijas acumuladas sobre los tiles se reinician en cada pasada y las tablas LUT (`gTileX`, `gTileY`, etc.) dependen exclusivamente de las dimensiones de máscara.
+  4. El estado temporal inter-fotograma (`SubjectMatte`: alfa previo, respuesta de movimiento y firma geométrica/origen) reside por completo dentro de cada `AiVisionContextState` aislado.
+
+### 15.4 Resultados de Verificación (`CP-P03-A`)
+
+- `npm test` (`tsx --test tests/*.test.ts`): **127/127 pruebas superadas** (`119` previas de `CP-P02` + `8` nuevas de `CP-P03-A` en `tests/processingContext.test.ts` mediante adaptadores simulados en Node.js).
+- `npm run lint` (`tsc --noEmit && tsc -p electron/tsconfig.json --noEmit`): **0 errores**.
+- `npm run build` y `node scripts/build-electron.mjs`: compilación Web + Electron (`dist/`, `dist-electron/`) correcta, sin modificar archivos protegidos (`electron/*`, `package-lock.json`, `build-resources/icon.*`, `.github/workflows/*`, `/public/mediapipe/*`) y sin archivos `*sync*` en `public/` ni en `dist/`.
+- *Alcance honesto:* la ejecución en Linux valida contratos de arquitectura, aislamiento, memoria y lógica con adaptadores simulados; la validación física con hardware real en macOS ARM64 queda pendiente antes de cerrar `CP-P03-A`.
+
+### 15.5 Alcance Pendiente para Futuros Checkpoints y Criterios de Validación Física macOS ARM64
+
+- **Pendiente intencionadamente fuera de `CP-P03-A`:**
+  - `CP-P03-B..E`: unificación de modos de fusión (`screen`/`multiply`/`overlay`) en `Webgl2CompositorBackend`, optimización de `StaticGraphicRasterCache`, eliminación de la copia 2D adicional en `CameraViewport` (presentación directa 1:1 WebGL2) y perfilado sostenido 1080p/4K Apple Silicon.
+  - `CP-P04`: consola de audio multipista Web Audio y sincronización A/V.
+  - `CP-P05` y posteriores: grabación incremental a disco por IPC en Electron macOS y productividad de estudio.
+- **Criterios de validación física en macOS ARM64 (Apple Silicon / ANGLE Metal):**
+  1. Dos cámaras físicas simultáneas (p. ej. FaceTime HD + Continuity Camera) o cámara + `video-file` con LUTs, estabilización y recorte transparente `'transparent'` independientes, sin contaminación de máscaras ni parpadeo de `SubjectMatte`.
+  2. Escena `ai-tutorial-pip` (`Presentador Flotante` con recorte transparente y `overrideSourceProcessing: true`) + transición `fade` hacia `Cámara Principal` sin recorte (`overrideSourceProcessing: false`) usando la misma cámara física sin cortes ni recreación de pistas.
+  3. Capa `window`/`screen` bajo el presentador recortado con pixelado 0 % por filtros de cámara ni halos alrededor del cabello/manos, manteniendo fluidez estable y memoria GPU acotada tras cambios repetidos de escena.

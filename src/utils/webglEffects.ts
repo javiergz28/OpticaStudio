@@ -1,10 +1,43 @@
 import type { ColorAdjustments, FilterPresetId, VisualEffectId } from '../types/camera';
 
+export interface WebglEffectsBackendAdapter {
+  applyColorFilter?: (
+    srcCanvas: HTMLCanvasElement,
+    dstCtx: CanvasRenderingContext2D,
+    filterId: FilterPresetId,
+    adjustments: ColorAdjustments,
+    width: number,
+    height: number,
+    ctxState: WebglEffectsContextState
+  ) => boolean;
+  applyVisualEffect?: (
+    srcCanvas: HTMLCanvasElement,
+    dstCtx: CanvasRenderingContext2D,
+    effectId: VisualEffectId,
+    width: number,
+    height: number,
+    intensity: number,
+    ctxState: WebglEffectsContextState
+  ) => boolean;
+  disposeTexture?: (texture: WebGLTexture | null, ctxState: WebglEffectsContextState) => void;
+}
+
+export interface WebglEffectsContextState {
+  id: string;
+  texture: WebGLTexture | null;
+  pipelineGeneration: number;
+  failed: boolean;
+  lastErrorMessage: string | null;
+  disposed: boolean;
+  adapter: WebglEffectsBackendAdapter | null;
+}
+
 interface WebglPipelineState {
+  generation: number;
   canvas: HTMLCanvasElement;
   gl: WebGL2RenderingContext;
   vao: WebGLVertexArrayObject;
-  texture: WebGLTexture;
+  vbo: WebGLBuffer;
   effectProgram: WebGLProgram;
   uEffect: WebGLUniformLocation | null;
   uIntensity: WebGLUniformLocation | null;
@@ -19,10 +52,103 @@ interface WebglPipelineState {
   uSoftSkin: WebGLUniformLocation | null;
   uColorRes: WebGLUniformLocation | null;
   uColorTime: WebGLUniformLocation | null;
+  onContextLost: (event: Event) => void;
+  onContextRestored: () => void;
 }
 
 let state: WebglPipelineState | null = null;
+let pipelineGeneration = 0;
 let webglUnavailable = false;
+let webglContextLost = false;
+
+export function createWebglEffectsContext(
+  id: string,
+  adapter: WebglEffectsBackendAdapter | null = null
+): WebglEffectsContextState {
+  return {
+    id,
+    texture: null,
+    pipelineGeneration: 0,
+    failed: false,
+    lastErrorMessage: null,
+    disposed: false,
+    adapter,
+  };
+}
+
+const legacyWebglContext = createWebglEffectsContext('legacy:primary');
+
+export function getLegacyWebglEffectsContext(): WebglEffectsContextState {
+  return legacyWebglContext;
+}
+
+export function recoverWebglEffectsContext(ctxState: WebglEffectsContextState = legacyWebglContext): void {
+  ctxState.failed = false;
+  ctxState.lastErrorMessage = null;
+}
+
+export function isWebglContextFailed(ctxState: WebglEffectsContextState = legacyWebglContext): boolean {
+  return ctxState.failed;
+}
+
+export function disposeWebglEffectsContext(ctxState: WebglEffectsContextState): void {
+  const tex = ctxState.texture;
+  ctxState.texture = null;
+  ctxState.pipelineGeneration = 0;
+  ctxState.disposed = true;
+  if (ctxState.adapter?.disposeTexture) {
+    try {
+      ctxState.adapter.disposeTexture(tex, ctxState);
+    } catch {
+      // Ignore adapter cleanup errors
+    }
+  }
+  if (tex && state && !state.gl.isContextLost() && ctxState !== legacyWebglContext) {
+    try {
+      state.gl.deleteTexture(tex);
+    } catch {
+      // Ignore GL texture delete errors
+    }
+  } else if (tex && state && !state.gl.isContextLost() && ctxState === legacyWebglContext) {
+    try {
+      state.gl.deleteTexture(tex);
+    } catch {
+      // Ignore GL texture delete errors
+    }
+  }
+}
+
+export function disposeWebglEffects(): void {
+  disposeWebglEffectsContext(legacyWebglContext);
+  legacyWebglContext.disposed = false;
+  legacyWebglContext.failed = false;
+  legacyWebglContext.lastErrorMessage = null;
+
+  if (state) {
+    const current = state;
+    state = null;
+    try {
+      current.canvas.removeEventListener('webglcontextlost', current.onContextLost);
+      current.canvas.removeEventListener('webglcontextrestored', current.onContextRestored);
+    } catch {
+      // Ignore listener removal errors
+    }
+    if (!current.gl.isContextLost()) {
+      try {
+        current.gl.deleteBuffer(current.vbo);
+        current.gl.deleteVertexArray(current.vao);
+        current.gl.deleteProgram(current.effectProgram);
+        current.gl.deleteProgram(current.colorProgram);
+      } catch {
+        // Ignore GL resource cleanup errors
+      }
+    }
+    current.canvas.width = 0;
+    current.canvas.height = 0;
+  }
+  webglUnavailable = false;
+  webglContextLost = false;
+}
 
 const VERT_SRC = `#version 300 es
 in vec2 a_pos;
@@ -614,7 +740,7 @@ function linkProgram(
 }
 
 function ensureWebglPipeline(): WebglPipelineState | null {
-  if (webglUnavailable) return null;
+  if (webglUnavailable || webglContextLost) return null;
   if (state && !state.gl.isContextLost()) return state;
 
   try {
@@ -634,14 +760,19 @@ function ensureWebglPipeline(): WebglPipelineState | null {
     const effectProgram = linkProgram(gl, VERT_SRC, EFFECT_FRAG_SRC);
     const colorProgram = linkProgram(gl, VERT_SRC, COLOR_FRAG_SRC);
     if (!effectProgram || !colorProgram) {
+      if (effectProgram) gl.deleteProgram(effectProgram);
+      if (colorProgram) gl.deleteProgram(colorProgram);
       webglUnavailable = true;
       return null;
     }
 
     const vao = gl.createVertexArray();
     const vbo = gl.createBuffer();
-    const texture = gl.createTexture();
-    if (!vao || !vbo || !texture) {
+    if (!vao || !vbo) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (vbo) gl.deleteBuffer(vbo);
+      gl.deleteProgram(effectProgram);
+      gl.deleteProgram(colorProgram);
       webglUnavailable = true;
       return null;
     }
@@ -665,18 +796,28 @@ function ensureWebglPipeline(): WebglPipelineState | null {
       gl.vertexAttribPointer(posLocColor, 2, gl.FLOAT, false, 0, 0);
     }
 
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
 
+    const generation = ++pipelineGeneration;
+    const onContextLost = (event: Event) => {
+      event.preventDefault();
+      webglContextLost = true;
+      state = null;
+    };
+    const onContextRestored = () => {
+      webglContextLost = false;
+      webglUnavailable = false;
+      state = null;
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost);
+    canvas.addEventListener('webglcontextrestored', onContextRestored);
+
     state = {
+      generation,
       canvas,
       gl,
       vao,
-      texture,
+      vbo,
       effectProgram,
       uEffect: gl.getUniformLocation(effectProgram, 'u_effect'),
       uIntensity: gl.getUniformLocation(effectProgram, 'u_intensity'),
@@ -691,11 +832,47 @@ function ensureWebglPipeline(): WebglPipelineState | null {
       uSoftSkin: gl.getUniformLocation(colorProgram, 'u_softSkin'),
       uColorRes: gl.getUniformLocation(colorProgram, 'u_resolution'),
       uColorTime: gl.getUniformLocation(colorProgram, 'u_time'),
+      onContextLost,
+      onContextRestored,
     };
     return state;
   } catch {
     webglUnavailable = true;
     return null;
+  }
+}
+
+function ensureContextTexture(
+  pipe: WebglPipelineState,
+  ctxState: WebglEffectsContextState
+): WebGLTexture | null {
+  const { gl } = pipe;
+  if (ctxState.texture && ctxState.pipelineGeneration === pipe.generation) {
+    return ctxState.texture;
+  }
+  const texture = gl.createTexture();
+  if (!texture) return null;
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  ctxState.texture = texture;
+  ctxState.pipelineGeneration = pipe.generation;
+  return texture;
+}
+
+function ensurePipelineCanvasMinSize(
+  canvas: HTMLCanvasElement,
+  width: number,
+  height: number
+): void {
+  // Grow monotonically so alternating 1920x1080 and 1280x720 sources do not reallocate the backing surface.
+  const targetW = Math.max(canvas.width, width);
+  const targetH = Math.max(canvas.height, height);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
   }
 }
 
@@ -751,57 +928,97 @@ export function applyWebglColorFilter(
   filterId: FilterPresetId,
   adjustments: ColorAdjustments,
   width: number,
-  height: number
+  height: number,
+  ctxState: WebglEffectsContextState = legacyWebglContext
 ): boolean {
+  if (ctxState.disposed || ctxState.failed || width <= 0 || height <= 0) return false;
+
+  if (ctxState.adapter?.applyColorFilter) {
+    try {
+      return ctxState.adapter.applyColorFilter(
+        srcCanvas,
+        dstCtx,
+        filterId,
+        adjustments,
+        width,
+        height,
+        ctxState
+      );
+    } catch (error) {
+      ctxState.failed = true;
+      ctxState.lastErrorMessage = error instanceof Error ? error.message : String(error);
+      return false;
+    }
+  }
+
   const pipe = ensureWebglPipeline();
   if (!pipe) return false;
 
-  const {
-    canvas,
-    gl,
-    vao,
-    texture,
-    colorProgram,
-    uFilter,
-    uBrightness,
-    uContrast,
-    uSaturation,
-    uTemperature,
-    uSoftSkin,
-    uColorRes,
-    uColorTime,
-  } = pipe;
+  try {
+    const texture = ensureContextTexture(pipe, ctxState);
+    if (!texture) {
+      ctxState.failed = true;
+      ctxState.lastErrorMessage = 'No se pudo crear textura WebGL2 para el contexto';
+      return false;
+    }
 
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
+    const {
+      canvas,
+      gl,
+      vao,
+      colorProgram,
+      uFilter,
+      uBrightness,
+      uContrast,
+      uSaturation,
+      uTemperature,
+      uSoftSkin,
+      uColorRes,
+      uColorTime,
+    } = pipe;
+
+    ensurePipelineCanvasMinSize(canvas, width, height);
+
+    gl.viewport(0, 0, width, height);
+    gl.useProgram(colorProgram);
+    gl.bindVertexArray(vao);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
+
+    gl.uniform1i(uFilter, FILTER_INDEX[filterId] ?? 0);
+    gl.uniform1f(uBrightness, adjustments.brightness / 50);
+    gl.uniform1f(uContrast, adjustments.contrast / 50);
+    gl.uniform1f(uSaturation, adjustments.saturation / 100);
+    gl.uniform1f(uTemperature, adjustments.temperature / 50);
+    gl.uniform1f(uSoftSkin, adjustments.softSkin / 100);
+    gl.uniform2f(uColorRes, width, height);
+    gl.uniform1f(uColorTime, performance.now() / 1000);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    dstCtx.save();
+    dstCtx.clearRect(0, 0, width, height);
+    dstCtx.drawImage(
+      canvas,
+      0,
+      canvas.height - height,
+      width,
+      height,
+      0,
+      0,
+      width,
+      height
+    );
+    dstCtx.restore();
+
+    return true;
+  } catch (error) {
+    ctxState.failed = true;
+    ctxState.lastErrorMessage = error instanceof Error ? error.message : String(error);
+    return false;
   }
-
-  gl.viewport(0, 0, width, height);
-  gl.useProgram(colorProgram);
-  gl.bindVertexArray(vao);
-
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
-
-  gl.uniform1i(uFilter, FILTER_INDEX[filterId] ?? 0);
-  gl.uniform1f(uBrightness, adjustments.brightness / 50);
-  gl.uniform1f(uContrast, adjustments.contrast / 50);
-  gl.uniform1f(uSaturation, adjustments.saturation / 100);
-  gl.uniform1f(uTemperature, adjustments.temperature / 50);
-  gl.uniform1f(uSoftSkin, adjustments.softSkin / 100);
-  gl.uniform2f(uColorRes, width, height);
-  gl.uniform1f(uColorTime, performance.now() / 1000);
-
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-  dstCtx.save();
-  dstCtx.clearRect(0, 0, width, height);
-  dstCtx.drawImage(canvas, 0, 0, width, height);
-  dstCtx.restore();
-
-  return true;
 }
 
 /**
@@ -814,59 +1031,98 @@ export function applyWebglVisualEffect(
   effectId: VisualEffectId,
   width: number,
   height: number,
-  intensity: number
+  intensity: number,
+  ctxState: WebglEffectsContextState = legacyWebglContext
 ): boolean {
   const idx = EFFECT_INDEX[effectId] ?? 0;
-  if (idx === 0) return false;
+  if (idx === 0 || ctxState.disposed || ctxState.failed || width <= 0 || height <= 0) return false;
+
+  if (ctxState.adapter?.applyVisualEffect) {
+    try {
+      return ctxState.adapter.applyVisualEffect(
+        srcCanvas,
+        dstCtx,
+        effectId,
+        width,
+        height,
+        intensity,
+        ctxState
+      );
+    } catch (error) {
+      ctxState.failed = true;
+      ctxState.lastErrorMessage = error instanceof Error ? error.message : String(error);
+      return false;
+    }
+  }
 
   const pipe = ensureWebglPipeline();
   if (!pipe) return false;
 
-  const {
-    canvas,
-    gl,
-    effectProgram,
-    vao,
-    texture,
-    uEffect,
-    uIntensity,
-    uResolution,
-    uTime,
-  } = pipe;
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
+  try {
+    const texture = ensureContextTexture(pipe, ctxState);
+    if (!texture) {
+      ctxState.failed = true;
+      ctxState.lastErrorMessage = 'No se pudo crear textura WebGL2 para efecto';
+      return false;
+    }
+
+    const {
+      canvas,
+      gl,
+      effectProgram,
+      vao,
+      uEffect,
+      uIntensity,
+      uResolution,
+      uTime,
+    } = pipe;
+
+    ensurePipelineCanvasMinSize(canvas, width, height);
+
+    gl.viewport(0, 0, width, height);
+    gl.useProgram(effectProgram);
+    gl.bindVertexArray(vao);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
+
+    gl.uniform1i(uEffect, idx);
+    gl.uniform1f(uIntensity, intensity / 100);
+    gl.uniform2f(uResolution, width, height);
+    gl.uniform1f(uTime, performance.now() / 1000);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    dstCtx.drawImage(
+      canvas,
+      0,
+      canvas.height - height,
+      width,
+      height,
+      0,
+      0,
+      width,
+      height
+    );
+
+    // Crisp VHS date stamp overlay on 2D context
+    if (effectId === 'vhs-retro') {
+      const now = new Date();
+      const stamp = `PLAY ►  ${now.toLocaleDateString('es-ES')}  ${now.toLocaleTimeString('es-ES')}`;
+      dstCtx.save();
+      dstCtx.font = `600 ${Math.max(14, Math.round(height * 0.032))}px "JetBrains Mono", monospace`;
+      dstCtx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+      dstCtx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+      dstCtx.shadowBlur = 4;
+      dstCtx.fillText(stamp, Math.round(width * 0.04), Math.round(height * 0.92));
+      dstCtx.restore();
+    }
+
+    return true;
+  } catch (error) {
+    ctxState.failed = true;
+    ctxState.lastErrorMessage = error instanceof Error ? error.message : String(error);
+    return false;
   }
-
-  gl.viewport(0, 0, width, height);
-  gl.useProgram(effectProgram);
-  gl.bindVertexArray(vao);
-
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
-
-  gl.uniform1i(uEffect, idx);
-  gl.uniform1f(uIntensity, intensity / 100);
-  gl.uniform2f(uResolution, width, height);
-  gl.uniform1f(uTime, performance.now() / 1000);
-
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-  dstCtx.drawImage(canvas, 0, 0, width, height);
-
-  // Crisp VHS date stamp overlay on 2D context
-  if (effectId === 'vhs-retro') {
-    const now = new Date();
-    const stamp = `PLAY ►  ${now.toLocaleDateString('es-ES')}  ${now.toLocaleTimeString('es-ES')}`;
-    dstCtx.save();
-    dstCtx.font = `600 ${Math.max(14, Math.round(height * 0.032))}px "JetBrains Mono", monospace`;
-    dstCtx.fillStyle = 'rgba(255, 255, 255, 0.88)';
-    dstCtx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-    dstCtx.shadowBlur = 4;
-    dstCtx.fillText(stamp, Math.round(width * 0.04), Math.round(height * 0.92));
-    dstCtx.restore();
-  }
-
-  return true;
 }

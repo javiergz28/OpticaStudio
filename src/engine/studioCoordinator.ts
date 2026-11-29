@@ -32,11 +32,14 @@ import {
   resetLayerTransformInScene,
   setActiveScene,
   setLayerLocked,
+  setLayerOverrideProcessing,
   setLayerVisibility,
+  updateLayerProcessing,
   updateLayerStyle,
   updateLayerTransform,
   updateMultipleLayerTransforms,
   updateSource,
+  updateSourceSharedProcessing,
   validateProjectReferences,
 } from './sceneEngine';
 import {
@@ -61,6 +64,7 @@ import {
 } from './sourceManager';
 import type { AspectRatioId, ResolutionPresetId } from '../types/camera';
 import type {
+  LayerProcessing,
   LayerStyle,
   LayerTransform,
   SceneLayer,
@@ -247,6 +251,14 @@ export interface RemoveSourceResult {
   reason?: string;
 }
 
+export type ProcessingInvalidationEvent =
+  | { type: 'source-stream-changed'; sourceId: string }
+  | { type: 'source-removed'; sourceId: string }
+  | { type: 'layer-removed'; layerId: string; sourceId?: string }
+  | { type: 'layer-override-disabled'; layerId: string; sourceId: string }
+  | { type: 'scene-reset' }
+  | { type: 'disposed' };
+
 export interface StudioCoordinatorOptions {
   initialMode?: EngineMode;
   persistModePreference?: boolean;
@@ -262,6 +274,7 @@ export interface StudioCoordinatorOptions {
   onStateChange?: () => void;
   onFrameRendered?: (stats: CompositorFrameStats, surface: ProgramSurfaceLike) => void;
   onRecordingSafetyStop?: (reason: string) => void;
+  onProcessingInvalidate?: (event: ProcessingInvalidationEvent) => void;
 }
 
 function createDefaultCanvasSurface(width: number, height: number): ProgramSurfaceLike {
@@ -467,6 +480,9 @@ export class StudioCoordinator {
   private lastLoadSource: ProjectLoadResult['source'] = 'default';
 
   private unsubscribeSources: (() => void) | null = null;
+  private readonly processingInvalidationListeners = new Set<
+    (event: ProcessingInvalidationEvent) => void
+  >();
 
   constructor(options: StudioCoordinatorOptions = {}) {
     this.storageAdapter = options.storageAdapter ?? createBrowserStudioStorageAdapter();
@@ -479,6 +495,9 @@ export class StudioCoordinator {
     this.onStateChange = options.onStateChange;
     this.onFrameRendered = options.onFrameRendered;
     this.onRecordingSafetyStop = options.onRecordingSafetyStop;
+    if (options.onProcessingInvalidate) {
+      this.processingInvalidationListeners.add(options.onProcessingInvalidate);
+    }
 
     this.engineMode =
       options.initialMode ?? (this.persistModePreference ? readPersistedEngineMode() : 'legacy');
@@ -503,11 +522,36 @@ export class StudioCoordinator {
 
     this.unsubscribeSources = this.sourceManager.subscribe((ev) => {
       if (this.disposed) return;
+      if (ev.type === 'disconnected' || ev.type === 'reconnected') {
+        this.emitProcessingInvalidate({
+          type: 'source-stream-changed',
+          sourceId: ev.sourceId,
+        });
+      }
       if (ev.type === 'disconnected' || ev.type === 'state-changed' || ev.type === 'reconnected') {
         this.syncCompositorRuntime();
         this.onStateChange?.();
       }
     });
+  }
+
+  subscribeProcessingInvalidation(
+    listener: (event: ProcessingInvalidationEvent) => void
+  ): () => void {
+    this.processingInvalidationListeners.add(listener);
+    return () => {
+      this.processingInvalidationListeners.delete(listener);
+    };
+  }
+
+  private emitProcessingInvalidate(event: ProcessingInvalidationEvent): void {
+    for (const listener of this.processingInvalidationListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
   }
 
   isDisposed(): boolean {
@@ -1040,6 +1084,7 @@ export class StudioCoordinator {
 
   async reconnectSource(sourceId: string, force = false): Promise<SourceRuntimeEntry | null> {
     const entry = await this.sourceManager.reconnectSource(sourceId, { force });
+    this.emitProcessingInvalidate({ type: 'source-stream-changed', sourceId });
     this.syncCompositorRuntime();
     this.compositor?.renderFrameNow();
     this.onStateChange?.();
@@ -1051,6 +1096,170 @@ export class StudioCoordinator {
     const camSrc = this.project.sources.find((s) => s.kind === 'camera');
     if (!camSrc) return;
     this.compositor.setProcessedLayerSurface(camSrc.id, frame);
+  }
+
+  setProcessedLayerSurface(targetKey: string, frame: ProcessedLayerSurface | null): void {
+    this.compositor?.setProcessedLayerSurface(targetKey, frame);
+  }
+
+  pruneProcessedLayerSurfaces(activeTargetKeys: Set<string>): number {
+    return this.compositor?.pruneProcessedLayerSurfaces(activeTargetKeys) ?? 0;
+  }
+
+  /**
+   * Devuelve las escenas activas en ProgramCompositor (escena actual y escena saliente si hay Fade activo).
+   */
+  getActiveCompositionScenes(): StudioScene[] {
+    const active = this.getActiveScene();
+    const list: StudioScene[] = [];
+    if (active) list.push(active);
+    const trans = this.compositor?.getActiveTransition();
+    if (trans && trans.fromSceneId && trans.fromSceneId !== active?.id) {
+      const outgoing = this.project.scenes.find((s) => s.id === trans.fromSceneId);
+      if (outgoing) list.push(outgoing);
+    }
+    return list;
+  }
+
+  updateSourceSharedProcessing(
+    sourceId: string,
+    processingPatch: Partial<LayerProcessing>,
+    options?: { historyGroupKey?: string; historyLabel?: string }
+  ): { ok: boolean; reason?: string; source?: StudioSource } {
+    const prevProject = this.project;
+    const nextProject = updateSourceSharedProcessing(this.project, sourceId, processingPatch);
+    if (nextProject === this.project) {
+      return { ok: false, reason: 'Fuente no encontrada o sin cambios.' };
+    }
+    this.project = nextProject;
+    this.sourceManager.syncProjectDefinitions(this.project);
+    this.history.recordChange(prevProject, this.project, {
+      label: options?.historyLabel ?? 'Editar procesamiento de fuente',
+      groupKey: options?.historyGroupKey,
+    });
+    this.saver.schedule(this.project);
+
+    if (this.engineMode === 'studio' && this.compositor) {
+      const activeScene = this.getActiveScene();
+      if (activeScene) {
+        this.compositor.setSceneData(activeScene, this.project.sources);
+      }
+    }
+
+    this.onStateChange?.();
+    return {
+      ok: true,
+      source: this.project.sources.find((s) => s.id === sourceId),
+    };
+  }
+
+  updateSceneLayerProcessing(
+    sceneId: string,
+    layerId: string,
+    processingPatch: Partial<LayerProcessing>,
+    overrideSourceProcessing = true,
+    options?: { historyGroupKey?: string; historyLabel?: string }
+  ): { ok: boolean; reason?: string; layer?: SceneLayer } {
+    const scene = this.project.scenes.find((s) => s.id === sceneId);
+    const layer = scene?.layers.find((l) => l.id === layerId);
+    if (!scene || !layer) {
+      return { ok: false, reason: 'Capa o escena no encontrada.' };
+    }
+    if (layer.locked) {
+      return { ok: false, reason: 'La capa está bloqueada.' };
+    }
+
+    const prevProject = this.project;
+    const nextProject = updateLayerProcessing(
+      this.project,
+      sceneId,
+      layerId,
+      processingPatch,
+      overrideSourceProcessing
+    );
+    if (nextProject === this.project) {
+      return { ok: false, reason: 'No se pudo actualizar el procesamiento de la capa.' };
+    }
+
+    this.project = nextProject;
+    this.history.recordChange(prevProject, this.project, {
+      label: options?.historyLabel ?? 'Editar procesamiento de capa',
+      groupKey: options?.historyGroupKey,
+    });
+    this.saver.schedule(this.project);
+
+    const updatedLayer = this.project.scenes
+      .find((s) => s.id === sceneId)
+      ?.layers.find((l) => l.id === layerId);
+
+    if (!overrideSourceProcessing) {
+      this.compositor?.setProcessedLayerSurface(layerId, null);
+      this.emitProcessingInvalidate({
+        type: 'layer-override-disabled',
+        layerId,
+        sourceId: layer.sourceId,
+      });
+    }
+
+    if (this.engineMode === 'studio' && this.compositor) {
+      const activeScene = this.getActiveScene();
+      if (activeScene && activeScene.id === sceneId) {
+        this.compositor.setSceneData(activeScene, this.project.sources);
+      }
+    }
+
+    this.onStateChange?.();
+    return { ok: true, layer: updatedLayer };
+  }
+
+  setSceneLayerOverrideProcessing(
+    sceneId: string,
+    layerId: string,
+    enabled: boolean
+  ): { ok: boolean; reason?: string; layer?: SceneLayer } {
+    const scene = this.project.scenes.find((s) => s.id === sceneId);
+    const layer = scene?.layers.find((l) => l.id === layerId);
+    if (!scene || !layer) {
+      return { ok: false, reason: 'Capa o escena no encontrada.' };
+    }
+    if (layer.locked) {
+      return { ok: false, reason: 'La capa está bloqueada.' };
+    }
+
+    const prevProject = this.project;
+    const nextProject = setLayerOverrideProcessing(this.project, sceneId, layerId, enabled);
+    if (nextProject === this.project) {
+      return { ok: true, layer };
+    }
+
+    this.project = nextProject;
+    this.history.recordChange(prevProject, this.project, {
+      label: enabled ? 'Aislar procesamiento por capa' : 'Compartir procesamiento de fuente',
+    });
+    this.saver.schedule(this.project);
+
+    if (!enabled) {
+      this.compositor?.setProcessedLayerSurface(layerId, null);
+      this.emitProcessingInvalidate({
+        type: 'layer-override-disabled',
+        layerId,
+        sourceId: layer.sourceId,
+      });
+    }
+
+    if (this.engineMode === 'studio' && this.compositor) {
+      const activeScene = this.getActiveScene();
+      if (activeScene && activeScene.id === sceneId) {
+        this.compositor.setSceneData(activeScene, this.project.sources);
+        this.compositor.renderFrameNow();
+      }
+    }
+
+    const updatedLayer = this.project.scenes
+      .find((s) => s.id === sceneId)
+      ?.layers.find((l) => l.id === layerId);
+    this.onStateChange?.();
+    return { ok: true, layer: updatedLayer };
   }
 
   getHistoryStatus(): CompositionHistoryStatus {
@@ -1798,6 +2007,13 @@ export class StudioCoordinator {
     this.history.recordChange(prevProject, this.project, { label: 'Eliminar capa' });
     this.saver.schedule(this.project);
 
+    this.compositor?.setProcessedLayerSurface(layerId, null);
+    this.emitProcessingInvalidate({
+      type: 'layer-removed',
+      layerId,
+      sourceId: layer.sourceId,
+    });
+
     if (this.engineMode === 'studio' && this.compositor) {
       this.syncCompositorSceneAndRuntime();
       this.reconcileSourceConsumersAfterTransition();
@@ -2305,6 +2521,8 @@ export class StudioCoordinator {
     this.project = res.project;
     this.sourceManager.releaseSource(sourceId, COORDINATOR_CONSUMER_ID);
     this.sourceManager.syncProjectDefinitions(this.project);
+    this.compositor?.setProcessedLayerSurface(sourceId, null);
+    this.emitProcessingInvalidate({ type: 'source-removed', sourceId });
     if (
       target &&
       (target.kind === 'image' || target.kind === 'video-file' || target.kind === 'audio-file') &&
@@ -2329,6 +2547,7 @@ export class StudioCoordinator {
     this.saver.cancel();
     this.history.clear();
     this.sourceManager.releaseConsumer(COORDINATOR_CONSUMER_ID);
+    this.emitProcessingInvalidate({ type: 'scene-reset' });
     const fresh = createStarterStudioProject(
       this.project.recordingProfile.resolutionPreset,
       this.project.recordingProfile.aspectRatio
@@ -2552,6 +2771,9 @@ export class StudioCoordinator {
       this.unsubscribeSources();
       this.unsubscribeSources = null;
     }
+
+    this.emitProcessingInvalidate({ type: 'disposed' });
+    this.processingInvalidationListeners.clear();
 
     this.compositor?.dispose();
     this.compositor = null;

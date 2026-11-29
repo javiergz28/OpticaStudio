@@ -11,6 +11,7 @@ import {
   DEFAULT_DUAL_CAMERA_SETTINGS,
   DEFAULT_FOCUS_SETTINGS,
   DEFAULT_STABILIZATION_SETTINGS,
+  VIRTUAL_BACKGROUNDS,
   type AiSubjectBox,
   type AiVisionStatus,
   type AspectRatioId,
@@ -36,14 +37,23 @@ import {
   type VisualEffectId,
   type WorkspaceTab,
 } from './types/camera';
+import type {
+  LayerProcessing,
+  SceneLayer,
+  StudioScene,
+  StudioSource,
+} from './types/studio';
 import {
   clearBackgroundCalibration,
+  clearBackgroundImageCache,
   computeHistogram,
   computeMotionScore,
   getAlignedRawCanvas,
+  pruneBackgroundImageCache,
   renderCameraFrame,
   renderUnavailableCameraFrame,
   triggerBackgroundCalibration,
+  type CanvasProcessingContextState,
   type HistogramData,
 } from './utils/canvasProcessor';
 import {
@@ -65,6 +75,13 @@ import {
   readPersistedEngineMode,
   type EngineMode,
 } from './engine/engineCompatibility';
+import {
+  ProcessingContextRegistry,
+  isEligibleForLayerProcessing,
+  resolveProcessedSurfaceTargetKey,
+  resolveProcessingContextKey,
+} from './engine/processingContext';
+import { resolveEffectiveLayerProcessing } from './engine/sceneEngine';
 import type { PreferredCompositorBackend } from './engine/studioCoordinator';
 import type { MediaStreamLike } from './engine/sourceManager';
 import {
@@ -318,8 +335,12 @@ export default function App() {
   const secondaryVideoElRef = useRef<HTMLVideoElement | null>(null);
   const outputPipVideoRef = useRef<HTMLVideoElement | null>(null);
   const unavailableCameraCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const processedCameraCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const processedCameraVersionRef = useRef<number>(0);
+  const processingRegistryRef = useRef<ProcessingContextRegistry | null>(null);
+  const videoFrameSeqMapRef = useRef<WeakMap<HTMLVideoElement, number>>(new WeakMap());
+  const videoFrameRvfcRegisteredRef = useRef<WeakSet<HTMLVideoElement>>(new WeakSet());
+  const customBgUrlByContextRef = useRef<Map<string, string>>(new Map());
+  const activeStudioCanvasContextRef = useRef<CanvasProcessingContextState | null>(null);
+  const [, setCalibratedBgVersion] = useState(0);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const secondaryStreamRef = useRef<MediaStream | null>(null);
@@ -404,6 +425,300 @@ export default function App() {
     }
   }, [studioEngine.engineMode, activeStudioScene, selectedStudioLayerId]);
 
+  const activeStudioProcessingTarget = useMemo<{
+    scene: StudioScene;
+    layer: SceneLayer;
+    source: StudioSource;
+    contextKey: string;
+    processing: LayerProcessing;
+  } | null>(() => {
+    if (studioEngine.engineMode !== 'studio' || !activeStudioScene) {
+      return null;
+    }
+    const sourceById = new Map(studioEngine.projectSources.map((s) => [s.id, s]));
+    const visibleLayers = activeStudioScene.layers.filter((l) => l.visible);
+
+    let chosenLayer: SceneLayer | undefined;
+    let chosenSource: StudioSource | undefined;
+
+    if (selectedStudioLayerId) {
+      const selLayer = visibleLayers.find((l) => l.id === selectedStudioLayerId);
+      const selSource = selLayer ? sourceById.get(selLayer.sourceId) : undefined;
+      if (selLayer && selSource && isEligibleForLayerProcessing(selSource.kind)) {
+        chosenLayer = selLayer;
+        chosenSource = selSource;
+      }
+    }
+
+    if (!chosenLayer || !chosenSource) {
+      for (const layer of visibleLayers) {
+        const src = sourceById.get(layer.sourceId);
+        if (src && src.kind === 'camera') {
+          chosenLayer = layer;
+          chosenSource = src;
+          break;
+        }
+      }
+    }
+
+    if (!chosenLayer || !chosenSource) {
+      for (const layer of visibleLayers) {
+        const src = sourceById.get(layer.sourceId);
+        if (src && isEligibleForLayerProcessing(src.kind)) {
+          chosenLayer = layer;
+          chosenSource = src;
+          break;
+        }
+      }
+    }
+
+    if (!chosenLayer || !chosenSource) {
+      return null;
+    }
+
+    return {
+      scene: activeStudioScene,
+      layer: chosenLayer,
+      source: chosenSource,
+      contextKey: resolveProcessingContextKey(chosenLayer, chosenSource),
+      processing: resolveEffectiveLayerProcessing(chosenLayer, chosenSource),
+    };
+  }, [
+    studioEngine.engineMode,
+    activeStudioScene,
+    selectedStudioLayerId,
+    studioEngine.projectSources,
+  ]);
+
+  const activeStudioProcessingTargetRef = useRef(activeStudioProcessingTarget);
+  activeStudioProcessingTargetRef.current = activeStudioProcessingTarget;
+
+  const uiFilterId = activeStudioProcessingTarget
+    ? activeStudioProcessingTarget.processing.filterId
+    : filterId;
+  const uiEffectId = activeStudioProcessingTarget
+    ? activeStudioProcessingTarget.processing.effectId
+    : effectId;
+  const uiAdjustments = activeStudioProcessingTarget
+    ? activeStudioProcessingTarget.processing.adjustments
+    : adjustments;
+  const uiFocus = activeStudioProcessingTarget
+    ? activeStudioProcessingTarget.processing.focus
+    : focus;
+  const uiStabilization = activeStudioProcessingTarget
+    ? activeStudioProcessingTarget.processing.stabilization
+    : stabilization;
+  const uiBackground: BackgroundSegmentationSettings = useMemo(() => {
+    if (!activeStudioProcessingTarget) return background;
+    const bg = activeStudioProcessingTarget.processing.background;
+    const ctxState = processingRegistryRef.current?.getContext(
+      activeStudioProcessingTarget.contextKey
+    );
+    const customUrl =
+      customBgUrlByContextRef.current.get(activeStudioProcessingTarget.contextKey) ??
+      bg.customAssetRef ??
+      null;
+    return {
+      mode: bg.mode as BackgroundSegmentationSettings['mode'],
+      useAi: bg.useAi,
+      solidColor: bg.solidColor,
+      imageId: bg.imageId,
+      customImageUrl: customUrl,
+      sensitivity: bg.sensitivity,
+      edgeSoftness: bg.edgeSoftness,
+      blurAmount: bg.blurAmount,
+      hasCalibratedBg: Boolean(ctxState?.canvasContext.calibratedBgYCbCr),
+    };
+  }, [activeStudioProcessingTarget, background]);
+
+  const applyStudioOrLegacyProcessingPatch = useCallback(
+    (
+      patchBuilder: (current: LayerProcessing) => Partial<LayerProcessing>,
+      legacySync?: (targetIsPrimaryCamera: boolean) => void
+    ) => {
+      const target = activeStudioProcessingTargetRef.current;
+      if (engineModeRef.current === 'studio' && target) {
+        const patch = patchBuilder(target.processing);
+        if (target.layer.overrideSourceProcessing) {
+          studioEngineRef.current.updateSceneLayerProcessing(
+            target.scene.id,
+            target.layer.id,
+            patch,
+            true
+          );
+        } else {
+          studioEngineRef.current.updateSourceSharedProcessing(target.source.id, patch);
+        }
+        const primaryCam = studioEngineRef.current
+          .getProject()
+          .sources.find((s) => s.kind === 'camera');
+        legacySync?.(Boolean(primaryCam && primaryCam.id === target.source.id));
+        return;
+      }
+      legacySync?.(true);
+    },
+    []
+  );
+
+  const handleChangeFilter = useCallback(
+    (nextFilter: FilterPresetId) => {
+      applyStudioOrLegacyProcessingPatch(
+        () => ({ filterId: nextFilter }),
+        (syncLegacy) => {
+          if (syncLegacy) setFilterId(nextFilter);
+        }
+      );
+    },
+    [applyStudioOrLegacyProcessingPatch]
+  );
+
+  const handleChangeEffect = useCallback(
+    (nextEffect: VisualEffectId) => {
+      applyStudioOrLegacyProcessingPatch(
+        () => ({ effectId: nextEffect }),
+        (syncLegacy) => {
+          if (syncLegacy) setEffectId(nextEffect);
+        }
+      );
+    },
+    [applyStudioOrLegacyProcessingPatch]
+  );
+
+  const handleChangeAdjustments = useCallback(
+    (updater: (prev: ColorAdjustments) => ColorAdjustments) => {
+      const target = activeStudioProcessingTargetRef.current;
+      if (engineModeRef.current === 'studio' && target) {
+        const nextAdj = updater(target.processing.adjustments);
+        applyStudioOrLegacyProcessingPatch(
+          () => ({ adjustments: nextAdj }),
+          (syncLegacy) => {
+            if (syncLegacy) setAdjustments(nextAdj);
+          }
+        );
+        return;
+      }
+      setAdjustments(updater);
+    },
+    [applyStudioOrLegacyProcessingPatch]
+  );
+
+  const handleChangeFocus = useCallback(
+    (updater: (prev: FocusSettings) => FocusSettings) => {
+      const target = activeStudioProcessingTargetRef.current;
+      if (engineModeRef.current === 'studio' && target) {
+        const nextFocus = updater(target.processing.focus);
+        applyStudioOrLegacyProcessingPatch(
+          () => ({ focus: nextFocus }),
+          (syncLegacy) => {
+            if (syncLegacy) setFocus(nextFocus);
+          }
+        );
+        return;
+      }
+      setFocus(updater);
+    },
+    [applyStudioOrLegacyProcessingPatch]
+  );
+
+  const handleChangeStabilization = useCallback(
+    (updater: (prev: StabilizationSettings) => StabilizationSettings) => {
+      const target = activeStudioProcessingTargetRef.current;
+      if (engineModeRef.current === 'studio' && target) {
+        const nextStab = updater(target.processing.stabilization);
+        applyStudioOrLegacyProcessingPatch(
+          () => ({ stabilization: nextStab }),
+          (syncLegacy) => {
+            if (syncLegacy) setStabilization(nextStab);
+          }
+        );
+        return;
+      }
+      setStabilization(updater);
+    },
+    [applyStudioOrLegacyProcessingPatch]
+  );
+
+  const handleChangeBackground = useCallback(
+    (updater: (prev: BackgroundSegmentationSettings) => BackgroundSegmentationSettings) => {
+      const target = activeStudioProcessingTargetRef.current;
+      if (engineModeRef.current === 'studio' && target) {
+        const currentBg = target.processing.background;
+        const currentAsSettings: BackgroundSegmentationSettings = {
+          mode: currentBg.mode as BackgroundSegmentationSettings['mode'],
+          useAi: currentBg.useAi,
+          solidColor: currentBg.solidColor,
+          imageId: currentBg.imageId,
+          customImageUrl:
+            customBgUrlByContextRef.current.get(target.contextKey) ??
+            currentBg.customAssetRef ??
+            null,
+          sensitivity: currentBg.sensitivity,
+          edgeSoftness: currentBg.edgeSoftness,
+          blurAmount: currentBg.blurAmount,
+          hasCalibratedBg: Boolean(
+            processingRegistryRef.current?.getContext(target.contextKey)?.canvasContext
+              .calibratedBgYCbCr
+          ),
+        };
+        const nextBg = updater(currentAsSettings);
+        if (nextBg.customImageUrl) {
+          customBgUrlByContextRef.current.set(target.contextKey, nextBg.customImageUrl);
+        } else {
+          customBgUrlByContextRef.current.delete(target.contextKey);
+        }
+        applyStudioOrLegacyProcessingPatch(
+          () => ({
+            background: {
+              mode: nextBg.mode,
+              useAi: nextBg.useAi,
+              solidColor: nextBg.solidColor,
+              imageId: nextBg.imageId,
+              customAssetRef:
+                nextBg.customImageUrl && !nextBg.customImageUrl.startsWith('blob:')
+                  ? nextBg.customImageUrl
+                  : currentBg.customAssetRef,
+              sensitivity: nextBg.sensitivity,
+              edgeSoftness: nextBg.edgeSoftness,
+              blurAmount: nextBg.blurAmount,
+            },
+          }),
+          (syncLegacy) => {
+            if (syncLegacy) setBackground(nextBg);
+          }
+        );
+        return;
+      }
+      setBackground(updater);
+    },
+    [applyStudioOrLegacyProcessingPatch]
+  );
+
+  const handleCalibrateBackground = useCallback(() => {
+    const target = activeStudioProcessingTargetRef.current;
+    if (engineModeRef.current === 'studio' && target && processingRegistryRef.current) {
+      if (!processingRegistryRef.current.triggerCalibration(target.contextKey)) {
+        processingRegistryRef.current.getOrCreateContext(target.contextKey, {
+          sourceId: target.source.id,
+          layerId: target.layer.overrideSourceProcessing ? target.layer.id : null,
+        });
+        processingRegistryRef.current.triggerCalibration(target.contextKey);
+      }
+      return;
+    }
+    triggerBackgroundCalibration();
+  }, []);
+
+  const handleClearBackgroundCalibration = useCallback(() => {
+    const target = activeStudioProcessingTargetRef.current;
+    if (engineModeRef.current === 'studio' && target && processingRegistryRef.current) {
+      processingRegistryRef.current.clearCalibration(target.contextKey);
+      setCalibratedBgVersion((v) => v + 1);
+      return;
+    }
+    clearBackgroundCalibration();
+    setBackground((p) => ({ ...p, hasCalibratedBg: false }));
+  }, []);
+
   const dims = useMemo(
     () => getDimensions(resolutionPreset, aspectRatio, sensorSize),
     [resolutionPreset, aspectRatio, sensorSize]
@@ -430,17 +745,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (focus.aiTrackingEnabled || focus.aiAutoFocus) {
+    if (uiFocus.aiTrackingEnabled || uiFocus.aiAutoFocus) {
       void ensureAiFaceDetector();
     }
-  }, [focus.aiTrackingEnabled, focus.aiAutoFocus]);
+  }, [uiFocus.aiTrackingEnabled, uiFocus.aiAutoFocus]);
 
   useEffect(() => {
-    if (background.mode === 'transparent' || ((background.mode !== 'none' || activeTab === 'filters') && background.useAi)) {
+    if (
+      uiBackground.mode === 'transparent' ||
+      ((uiBackground.mode !== 'none' || activeTab === 'filters') && uiBackground.useAi)
+    ) {
       void ensureAiSegmenter();
     }
-    resetAiSegmentationTemporalBuffer();
-  }, [background.mode, background.useAi, activeTab]);
+    if (studioEngine.engineMode !== 'studio') {
+      resetAiSegmentationTemporalBuffer();
+    }
+  }, [uiBackground.mode, uiBackground.useAi, activeTab, studioEngine.engineMode]);
 
   const refreshDevices = useCallback(async (): Promise<{
     vids: MediaDeviceInfo[];
@@ -748,6 +1068,25 @@ export default function App() {
     [aspectRatio, refreshDevices, resolutionPreset, setupAudioAnalyser]
   );
 
+  useEffect(() => {
+    const unsubscribe = studioEngine.subscribeProcessingInvalidation((ev) => {
+      const registry = processingRegistryRef.current;
+      if (!registry) return;
+      if (ev.type === 'source-stream-changed' || ev.type === 'source-removed') {
+        registry.invalidateSource(ev.sourceId);
+      } else if (ev.type === 'layer-removed' || ev.type === 'layer-override-disabled') {
+        const layerKey = `layer:${ev.layerId}`;
+        registry.disposeContext(layerKey);
+        customBgUrlByContextRef.current.delete(layerKey);
+      } else if (ev.type === 'scene-reset' || ev.type === 'disposed') {
+        registry.disposeAll();
+        customBgUrlByContextRef.current.clear();
+        activeStudioCanvasContextRef.current = null;
+      }
+    });
+    return unsubscribe;
+  }, [studioEngine]);
+
   // Initialize camera on mount only when starting in Legacy mode (no race with Studio Engine)
   useEffect(() => {
     if (initialEngineMode !== 'studio') {
@@ -760,6 +1099,11 @@ export default function App() {
       screenStreamRef.current?.getTracks().forEach((t) => t.stop());
       secondaryStreamRef.current?.getTracks().forEach((t) => t.stop());
       audioAnalyserRef.current?.ctx.close().catch(() => {});
+      processingRegistryRef.current?.disposeAll();
+      processingRegistryRef.current = null;
+      activeStudioCanvasContextRef.current = null;
+      customBgUrlByContextRef.current.clear();
+      clearBackgroundImageCache();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1591,7 +1935,10 @@ export default function App() {
         return;
       }
 
-      studioEngine.setProcessedCameraSurface(null);
+      processingRegistryRef.current?.disposeAll();
+      activeStudioCanvasContextRef.current = null;
+      studioEngine.pruneProcessedLayerSurfaces(new Set());
+      pruneBackgroundImageCache(new Set());
       setIsScreenPipActive(false);
 
       const handedTracks = [
@@ -1744,7 +2091,7 @@ export default function App() {
         await saveMediaItem(item);
 
         if (setAsBackground) {
-          setBackground((p) => ({
+          handleChangeBackground((p) => ({
             ...p,
             mode: 'image',
             imageId: 'custom',
@@ -1917,9 +2264,35 @@ export default function App() {
     if (!unavailableCameraCanvasRef.current) {
       unavailableCameraCanvasRef.current = document.createElement('canvas');
     }
-    if (!processedCameraCanvasRef.current) {
-      processedCameraCanvasRef.current = document.createElement('canvas');
+    if (!processingRegistryRef.current) {
+      processingRegistryRef.current = new ProcessingContextRegistry();
     }
+
+    const activeContextKeys = new Set<string>();
+    const activeTargetKeys = new Set<string>();
+    const processedThisTick = new Set<string>();
+    const activeBgUrls = new Set<string>();
+
+    const registerVideoFrameCounter = (vid: HTMLVideoElement) => {
+      if (videoFrameRvfcRegisteredRef.current.has(vid)) return;
+      const rvfc = (
+        vid as HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+        }
+      ).requestVideoFrameCallback;
+      if (typeof rvfc !== 'function') return;
+      videoFrameRvfcRegisteredRef.current.add(vid);
+      const onFrame = () => {
+        if (!vid.srcObject && !vid.currentSrc && !vid.src) {
+          videoFrameRvfcRegisteredRef.current.delete(vid);
+          return;
+        }
+        const curr = videoFrameSeqMapRef.current.get(vid) ?? 0;
+        videoFrameSeqMapRef.current.set(vid, curr + 1);
+        rvfc.call(vid, onFrame);
+      };
+      rvfc.call(vid, onFrame);
+    };
 
     const renderLoop = (now: number) => {
       const s = renderStateRef.current;
@@ -1938,118 +2311,129 @@ export default function App() {
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (ctx && !s.frozen) {
           if (isStudioMode) {
-            // Modo Studio Engine: ProgramCompositor gobierna la composición maestra sin duplicar motores.
+            // Modo Studio Engine: ProcessingContextRegistry procesa por contexto (sourceId / layerId)
+            // y entrega superficies aisladas al ProgramCompositor sin capturar hardware duplicado.
             const coordEngine = studioEngineRef.current;
-            const camVid = coordEngine.getActiveCameraVideoElement();
-            const camLive =
-              Boolean(camVid && camVid.readyState >= 2 && camVid.videoWidth > 0);
-
-            if (camLive && camVid) {
-              const vidW = camVid.videoWidth;
-              const vidH = camVid.videoHeight;
-              if (
-                vidW !== lastKnownSensorRef.current.w ||
-                vidH !== lastKnownSensorRef.current.h
-              ) {
-                lastKnownSensorRef.current = { w: vidW, h: vidH };
-                setSensorSize({ w: vidW, h: vidH });
-              }
+            if (!processingRegistryRef.current) {
+              processingRegistryRef.current = new ProcessingContextRegistry();
             }
+            const registry = processingRegistryRef.current;
 
-            const hasColorAdjustments =
-              s.adjustments.brightness !== 0 ||
-              s.adjustments.contrast !== 0 ||
-              s.adjustments.saturation !== 0 ||
-              s.adjustments.temperature !== 0 ||
-              s.adjustments.softSkin !== 0 ||
-              s.adjustments.vignette !== 0;
+            activeContextKeys.clear();
+            activeTargetKeys.clear();
+            processedThisTick.clear();
+            activeBgUrls.clear();
 
-            const needsCameraBridge =
-              s.mirror ||
-              s.flipVertical ||
-              s.rotation !== 0 ||
-              s.zoom > 1.01 ||
-              s.filterId !== 'none' ||
-              s.effectId !== 'none' ||
-              s.background.mode !== 'none' ||
-              s.stabilization.enabled ||
-              s.focus.apertureBlur > 0 ||
-              s.focus.mode === 'manual' ||
-              s.focus.aiTrackingEnabled ||
-              s.focus.aiAutoFocus ||
-              hasColorAdjustments;
+            const project = coordEngine.getProject();
+            const sourceById = new Map(project.sources.map((src) => [src.id, src]));
+            const entryById = new Map(
+              coordEngine.getActiveSourceRuntimeEntries().map((e) => [e.source.id, e])
+            );
+            const primaryCameraSourceId =
+              project.sources.find((src) => src.kind === 'camera')?.id ?? null;
+            const activeScenes = coordEngine.getActiveCompositionScenes();
 
-            if (camLive && camVid && needsCameraBridge) {
-              const bridgeSrc = camVid;
-              const bSrcW = camVid.videoWidth;
-              const bSrcH = camVid.videoHeight;
-              const swapBridgeDims = s.rotation === 90 || s.rotation === 270;
-              const effectiveSrcW = swapBridgeDims ? bSrcH : bSrcW;
-              const effectiveSrcH = swapBridgeDims ? bSrcW : bSrcH;
+            for (const scene of activeScenes) {
+              for (const layer of scene.layers) {
+                if (!layer.visible) continue;
+                const source = sourceById.get(layer.sourceId);
+                if (!source || !isEligibleForLayerProcessing(source.kind)) {
+                  continue;
+                }
 
-              const procCanvas = processedCameraCanvasRef.current!;
-              const procW = Math.min(s.background.mode === 'transparent' ? 1920 : 1280, effectiveSrcW);
-              const procH = Math.round(procW * (effectiveSrcH / Math.max(1, effectiveSrcW)));
-              if (procCanvas.width !== procW || procCanvas.height !== procH) {
-                procCanvas.width = procW;
-                procCanvas.height = procH;
-              }
-              const procCtx = procCanvas.getContext('2d');
-              if (procCtx) {
-                // Solo procesa la capa de cámara; jamás aplica filtros a la ventana compartida
-                const hasTransparentSubject = renderCameraFrame(
-                  procCtx,
-                  bridgeSrc,
-                  bSrcW,
-                  bSrcH,
-                  {
-                    width: procW,
-                    height: procH,
-                    cameraOnlyAlpha: true,
-                    mirror: s.mirror,
-                    flipVertical: s.flipVertical,
-                    rotation: s.rotation,
-                    fitMode: s.fitMode,
-                    zoom: s.zoom,
-                    panX: s.panX,
-                    panY: s.panY,
-                    filterId: s.filterId,
-                    effectId: s.effectId,
-                    adjustments: s.adjustments,
-                    focus: s.focus,
-                    stabilization: s.stabilization,
-                    background: s.background,
-                    branding: {
-                      showTimestamp: false,
-                      showLowerThird: false,
-                      lowerThirdName: '',
-                      lowerThirdTitle: '',
-                      cinemaFrame: false,
-                    },
-                    abSplitEnabled: false,
-                    abSplitPosition: 0.5,
-                  },
-                  null,
-                  () => {
-                    setBackground((prev) => ({ ...prev, hasCalibratedBg: true }));
+                const contextKey = resolveProcessingContextKey(layer, source);
+                const targetKey = resolveProcessedSurfaceTargetKey(layer, source);
+                activeContextKeys.add(contextKey);
+
+                const effectiveProcessing = resolveEffectiveLayerProcessing(layer, source);
+                const customBgUrl = customBgUrlByContextRef.current.get(contextKey);
+                if (effectiveProcessing.background.mode === 'image') {
+                  const chosenBgSrc =
+                    effectiveProcessing.background.imageId === 'custom' &&
+                    (customBgUrl ?? effectiveProcessing.background.customAssetRef)
+                      ? (customBgUrl ?? effectiveProcessing.background.customAssetRef)!
+                      : VIRTUAL_BACKGROUNDS.find(
+                          (v) => v.id === effectiveProcessing.background.imageId
+                        )?.src ?? VIRTUAL_BACKGROUNDS[0].src;
+                  activeBgUrls.add(chosenBgSrc);
+                }
+
+                if (processedThisTick.has(contextKey)) {
+                  if (registry.getContext(contextKey)?.lastProcessedFrame) {
+                    activeTargetKeys.add(targetKey);
+                  }
+                  continue;
+                }
+                processedThisTick.add(contextKey);
+
+                const entry = entryById.get(source.id);
+                const videoEl = entry?.resources.videoElement ?? null;
+                const isLiveVideo = Boolean(
+                  videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0
+                );
+
+                if (isLiveVideo && videoEl) {
+                  registerVideoFrameCounter(videoEl);
+                  if (source.id === primaryCameraSourceId) {
+                    const vidW = videoEl.videoWidth;
+                    const vidH = videoEl.videoHeight;
+                    if (
+                      vidW !== lastKnownSensorRef.current.w ||
+                      vidH !== lastKnownSensorRef.current.h
+                    ) {
+                      lastKnownSensorRef.current = { w: vidW, h: vidH };
+                      setSensorSize({ w: vidW, h: vidH });
+                    }
+                  }
+                }
+
+                const isPrimaryCam = source.id === primaryCameraSourceId;
+                const res = registry.processLayer({
+                  source,
+                  layer,
+                  processing: effectiveProcessing,
+                  videoElement: isLiveVideo ? videoEl : null,
+                  rVfcSeq: isLiveVideo && videoEl ? videoFrameSeqMapRef.current.get(videoEl) : undefined,
+                  customBackgroundUrl: customBgUrl,
+                  sensorOverrides: isPrimaryCam
+                    ? {
+                        mirror: s.mirror,
+                        flipVertical: s.flipVertical,
+                        rotation: s.rotation,
+                        fitMode: s.fitMode,
+                        zoom: s.zoom,
+                        panX: s.panX,
+                        panY: s.panY,
+                      }
+                    : undefined,
+                  onCalibrated: () => {
+                    if (isPrimaryCam) {
+                      setBackground((prev) => ({ ...prev, hasCalibratedBg: true }));
+                    }
+                    setCalibratedBgVersion((v) => v + 1);
                     s.showToast('Fondo vacío calibrado');
                   },
-                  null
-                );
-                processedCameraVersionRef.current += 1;
-                coordEngine.setProcessedCameraSurface({
-                  surface: procCanvas,
-                  width: procW,
-                  height: procH,
-                  alphaMode: hasTransparentSubject ? 'premultiplied' : 'straight',
-                  frameVersion: processedCameraVersionRef.current,
-                  hasTransparentSubject,
                 });
+
+                if (res.processed) {
+                  activeTargetKeys.add(res.targetKey);
+                  if (!res.skippedSameFrame) {
+                    coordEngine.setProcessedLayerSurface(res.targetKey, res.processed);
+                  }
+                } else {
+                  coordEngine.setProcessedLayerSurface(res.targetKey, null);
+                }
               }
-            } else {
-              resetAiSegmentationTemporalBuffer();
-              coordEngine.setProcessedCameraSurface(null);
             }
+
+            registry.pruneUnusedContexts(activeContextKeys);
+            coordEngine.pruneProcessedLayerSurfaces(activeTargetKeys);
+            pruneBackgroundImageCache(activeBgUrls);
+
+            const focusTarget = activeStudioProcessingTargetRef.current;
+            activeStudioCanvasContextRef.current = focusTarget
+              ? registry.getContext(focusTarget.contextKey)?.canvasContext ?? null
+              : null;
 
             // Presentación 1:1 en CameraViewport desde ProgramCanvas (sin duplicar composición)
             const progCanvas = coordEngine.getProgramCanvas();
@@ -2189,20 +2573,27 @@ export default function App() {
           }
 
           // Real-time AI Subject / Face Recognition (~12fps on aligned raw frame)
-          if ((s.focus.aiTrackingEnabled || s.focus.aiAutoFocus) && now - lastAiDetTime > 85) {
+          const activeFocus = isStudioMode
+            ? activeStudioProcessingTargetRef.current?.processing.focus ?? s.focus
+            : s.focus;
+          if ((activeFocus.aiTrackingEnabled || activeFocus.aiAutoFocus) && now - lastAiDetTime > 85) {
             lastAiDetTime = now;
-            const alignedRaw = getAlignedRawCanvas();
+            const alignedRaw = isStudioMode
+              ? (activeStudioCanvasContextRef.current
+                  ? getAlignedRawCanvas(activeStudioCanvasContextRef.current)
+                  : null)
+              : getAlignedRawCanvas();
             if (alignedRaw) {
               const boxes = detectSubjectsWithAi(alignedRaw);
               hadSubjectsPreviously = boxes.length > 0;
               setDetectedSubjects(boxes);
               if (
-                s.focus.aiAutoFocus &&
-                !s.focus.selectingArea &&
+                activeFocus.aiAutoFocus &&
+                !activeFocus.selectingArea &&
                 boxes.length > 0
               ) {
                 const primary = boxes[0];
-                setFocus((prev) => {
+                handleChangeFocus((prev) => {
                   const dx = primary.focusX - prev.areaX;
                   const dy = primary.focusY - prev.areaY;
                   if (Math.hypot(dx, dy) < 0.018) return prev;
@@ -2214,7 +2605,7 @@ export default function App() {
                 });
               }
             }
-          } else if (!s.focus.aiTrackingEnabled && !s.focus.aiAutoFocus && hadSubjectsPreviously) {
+          } else if (!activeFocus.aiTrackingEnabled && !activeFocus.aiAutoFocus && hadSubjectsPreviously) {
             hadSubjectsPreviously = false;
             setDetectedSubjects([]);
           }
@@ -2628,7 +3019,7 @@ export default function App() {
             onCaptureWindow={() => void captureOtherWindowScreenshot(false)}
             onImportImages={(files) => void importExternalScreenshots(files)}
             onUseAsBackground={(item) => {
-              setBackground((p) => ({
+              handleChangeBackground((p) => ({
                 ...p,
                 mode: 'image',
                 imageId: 'custom',
@@ -2652,7 +3043,7 @@ export default function App() {
             isDualCamActive={dualCam.enabled}
             onToggleScreenPip={() => void toggleScreenPip()}
             onReconnectSource={(sourceId) => void studioEngine.reconnectSource(sourceId, true)}
-            isTransparentCutoutActive={background.mode === 'transparent'}
+            isTransparentCutoutActive={uiBackground.mode === 'transparent'}
             onOpenRecordingLab={() => {
               setActiveTab('record');
               setStudioLabOpen(true);
@@ -2691,15 +3082,15 @@ export default function App() {
             setPanX(x);
             setPanY(y);
           }}
-          focus={focus}
-          onChangeFocus={setFocus}
-          stabilization={stabilization}
+          focus={uiFocus}
+          onChangeFocus={handleChangeFocus}
+          stabilization={uiStabilization}
           onToggleStabilization={() =>
-            setStabilization((p) => ({ ...p, enabled: !p.enabled }))
+            handleChangeStabilization((p) => ({ ...p, enabled: !p.enabled }))
           }
-          filterId={filterId}
-          effectId={effectId}
-          adjustments={adjustments}
+          filterId={uiFilterId}
+          effectId={uiEffectId}
+          adjustments={uiAdjustments}
           gridOverlay={gridOverlay}
           ringLight={ringLight}
           teleprompter={teleprompter}
@@ -2858,28 +3249,25 @@ export default function App() {
               setPanX(x);
               setPanY(y);
             }}
-            focus={focus}
-            onChangeFocus={setFocus}
+            focus={uiFocus}
+            onChangeFocus={handleChangeFocus}
             hardwareFocusSupported={hardwareFocusSupported}
-            stabilization={stabilization}
-            onChangeStabilization={setStabilization}
-            filterId={filterId}
-            onChangeFilter={setFilterId}
-            effectId={effectId}
-            onChangeEffect={setEffectId}
-            background={background}
-            onChangeBackground={setBackground}
-            onCalibrateBackground={() => triggerBackgroundCalibration()}
-            onClearBackgroundCalibration={() => {
-              clearBackgroundCalibration();
-              setBackground((p) => ({ ...p, hasCalibratedBg: false }));
-            }}
+            stabilization={uiStabilization}
+            onChangeStabilization={handleChangeStabilization}
+            filterId={uiFilterId}
+            onChangeFilter={handleChangeFilter}
+            effectId={uiEffectId}
+            onChangeEffect={handleChangeEffect}
+            background={uiBackground}
+            onChangeBackground={handleChangeBackground}
+            onCalibrateBackground={handleCalibrateBackground}
+            onClearBackgroundCalibration={handleClearBackgroundCalibration}
             onCaptureWindowAsBackground={() => void captureOtherWindowScreenshot(true)}
             onCaptureWindow={() => void captureOtherWindowScreenshot(false)}
             detectedSubjects={detectedSubjects}
             aiStatus={aiStatus}
-            adjustments={adjustments}
-            onChangeAdjustments={setAdjustments}
+            adjustments={uiAdjustments}
+            onChangeAdjustments={handleChangeAdjustments}
             abSplitEnabled={abSplitEnabled}
             onToggleAbSplit={() => setAbSplitEnabled((v) => !v)}
             ringLight={ringLight}
@@ -2948,7 +3336,7 @@ export default function App() {
             onToggleQrScanning={() => setQrScanning((v) => !v)}
             lastQrResult={lastQrResult}
             onQuickDocumentScan={() => {
-              setFilterId((curr) => (curr === 'document-scan' ? 'none' : 'document-scan'));
+              handleChangeFilter(uiFilterId === 'document-scan' ? 'none' : 'document-scan');
             }}
             studioEnginePanel={studioEnginePanelProps}
             appearanceSettings={appearance.settings}

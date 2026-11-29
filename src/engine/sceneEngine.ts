@@ -986,6 +986,18 @@ export function updateLayerProcessing(
           processing: {
             ...layer.processing,
             ...processingPatch,
+            adjustments: processingPatch.adjustments
+              ? { ...layer.processing?.adjustments, ...processingPatch.adjustments }
+              : layer.processing?.adjustments,
+            stabilization: processingPatch.stabilization
+              ? { ...layer.processing?.stabilization, ...processingPatch.stabilization }
+              : layer.processing?.stabilization,
+            focus: processingPatch.focus
+              ? { ...layer.processing?.focus, ...processingPatch.focus }
+              : layer.processing?.focus,
+            background: processingPatch.background
+              ? { ...layer.processing?.background, ...processingPatch.background }
+              : layer.processing?.background,
           },
         };
       }),
@@ -993,6 +1005,73 @@ export function updateLayerProcessing(
     };
   });
   return changed ? { ...project, scenes: nextScenes, updatedAt: now } : project;
+}
+
+export function setLayerOverrideProcessing(
+  project: StudioProject,
+  sceneId: string,
+  layerId: string,
+  enabled: boolean
+): StudioProject {
+  let changed = false;
+  const now = Date.now();
+  const nextScenes = project.scenes.map((scene) => {
+    if (scene.id !== sceneId) return scene;
+    return {
+      ...scene,
+      layers: scene.layers.map((layer) => {
+        if (layer.id !== layerId) return layer;
+        if (layer.overrideSourceProcessing === enabled) return layer;
+        changed = true;
+        const source = project.sources.find((s) => s.id === layer.sourceId);
+        const seededProcessing =
+          enabled && !layer.processing
+            ? resolveEffectiveLayerProcessing(layer, source)
+            : layer.processing;
+        return {
+          ...layer,
+          overrideSourceProcessing: enabled,
+          processing: seededProcessing,
+        };
+      }),
+      updatedAt: now,
+    };
+  });
+  return changed ? { ...project, scenes: nextScenes, updatedAt: now } : project;
+}
+
+export function updateSourceSharedProcessing(
+  project: StudioProject,
+  sourceId: string,
+  processingPatch: Partial<LayerProcessing>
+): StudioProject {
+  let changed = false;
+  const now = Date.now();
+  const nextSources = project.sources.map((src) => {
+    if (src.id !== sourceId) return src;
+    changed = true;
+    const prev = src.sharedProcessing;
+    return {
+      ...src,
+      sharedProcessing: {
+        ...prev,
+        ...processingPatch,
+        adjustments: processingPatch.adjustments
+          ? { ...prev?.adjustments, ...processingPatch.adjustments }
+          : prev?.adjustments,
+        stabilization: processingPatch.stabilization
+          ? { ...prev?.stabilization, ...processingPatch.stabilization }
+          : prev?.stabilization,
+        focus: processingPatch.focus
+          ? { ...prev?.focus, ...processingPatch.focus }
+          : prev?.focus,
+        background: processingPatch.background
+          ? { ...prev?.background, ...processingPatch.background }
+          : prev?.background,
+      },
+    };
+  });
+  return changed ? { ...project, sources: nextSources, updatedAt: now } : project;
 }
 
 /**

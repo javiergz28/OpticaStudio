@@ -319,61 +319,81 @@ function refineGuidedRegion(
 // One tile can be skipped entirely if no output pixel can enter the guided branch.
 // The two box-filter stages have a total support of 2r; the halo makes tiled
 // processing equivalent to the original full-frame filter, including global borders.
+//
+// CP-P03-A Concurrency & Isolation Invariant for Shared Scratch Buffers:
+// `refineGuidedAlpha` shares module-level typed arrays (`pBuf`..`tmpBuf`, `columnSums`,
+// `guidedTiles`, and pure geometry LUTs `axisX0`..`axisKey`) across contexts ONLY because:
+//   1. Execution is strictly synchronous and non-reentrant (enforced by `guidedRefineActive`).
+//   2. Zero output or temporal state is retained across invocations: every pixel written goes
+//      solely into the caller-provided `out` array; `guidedTiles` and `columnSums` are zeroed
+//      before each pass; `pBuf..tmpBuf` are overwritten on `[0, n)`; and `axis*` LUTs depend
+//      purely on `(mw, mh, w, h)` regardless of source/context.
 const GUIDED_TILE=48;
 let guidedTiles=new Uint8Array(0);
 let axisX0=new Int32Array(0),axisX1=new Int32Array(0),axisFx=new Float64Array(0);
 let axisY0=new Int32Array(0),axisY1=new Int32Array(0),axisFy=new Float64Array(0);
 let axisKey='';
+let guidedRefineActive = false;
+
 export function refineGuidedAlpha(
   alpha: Float32Array, mw: number, mh: number,
   guide: Uint8ClampedArray, w: number, h: number, out: Uint8ClampedArray,
   fullFrameReference = false
 ): void {
+  if (guidedRefineActive) {
+    throw new Error('refineGuidedAlpha no admite ejecución reentrante sobre scratch buffers compartidos');
+  }
   if (mw<1 || mh<1 || w<1 || h<1 || alpha.length<mw*mh || guide.length<w*h*4 || out.length<w*h*4)
     throw new Error('Dimensiones de máscara y guía incompatibles');
-  const r=Math.max(2,Math.min(5,Math.round(Math.min(w,h)/110)));
-  // Full-frame reference path is also useful for deterministic diagnostic comparisons.
-  if(fullFrameReference){
-    refineGuidedRegion(alpha,mw,mh,guide,w,h,out,0,0,w,h,0,0,w,h,r);return;
-  }
-  const cols=Math.ceil(w/GUIDED_TILE), rows=Math.ceil(h/GUIDED_TILE), count=cols*rows;
-  if(guidedTiles.length<count) guidedTiles=new Uint8Array(count);
-  guidedTiles.fill(0,0,count);
-  const key=[mw,mh,w,h].join(':');
-  if(axisKey!==key) {
-    axisX0=new Int32Array(w);axisX1=new Int32Array(w);axisFx=new Float64Array(w);
-    axisY0=new Int32Array(h);axisY1=new Int32Array(h);axisFy=new Float64Array(h);
-    for(let x=0;x<w;x++){const f=Math.max(0,Math.min(mw-1,(x+.5)*mw/w-.5));axisX0[x]=Math.floor(f);axisX1[x]=Math.min(mw-1,axisX0[x]+1);axisFx[x]=f-axisX0[x];}
-    for(let y=0;y<h;y++){const f=Math.max(0,Math.min(mh-1,(y+.5)*mh/h-.5));axisY0[y]=Math.floor(f);axisY1[y]=Math.min(mh-1,axisY0[y]+1);axisFy[y]=f-axisY0[y];}
-    axisKey=key;
-  }
-  let active=0;
-  for(let y=0;y<h;y++){
-    const row0=axisY0[y]*mw,row1=axisY1[y]*mw,fy=axisFy[y];
-    const tileRow=Math.floor(y/GUIDED_TILE)*cols;
-    for(let x=0;x<w;x++){
-      const a=alpha[row0+axisX0[x]],b=alpha[row0+axisX1[x]],c=alpha[row1+axisX0[x]],d=alpha[row1+axisX1[x]],fx=axisFx[x];
-      const base=Math.fround((a*(1-fx)+b*fx)*(1-fy)+(c*(1-fx)+d*fx)*fy);
-      const idx=(y*w+x)*4;
-      out[idx]=out[idx+1]=out[idx+2]=255;
-      out[idx+3]=Math.round(Math.max(0,Math.min(1,base))*255);
-      if(base>.004&&base<.996&&Math.max(a,b,c,d)-Math.min(a,b,c,d)>.015){
-        const tile=tileRow+Math.floor(x/GUIDED_TILE);
-        if(!guidedTiles[tile]){guidedTiles[tile]=1;active++;}
+
+  guidedRefineActive = true;
+  try {
+    const r=Math.max(2,Math.min(5,Math.round(Math.min(w,h)/110)));
+    // Full-frame reference path is also useful for deterministic diagnostic comparisons.
+    if(fullFrameReference){
+      refineGuidedRegion(alpha,mw,mh,guide,w,h,out,0,0,w,h,0,0,w,h,r);return;
+    }
+    const cols=Math.ceil(w/GUIDED_TILE), rows=Math.ceil(h/GUIDED_TILE), count=cols*rows;
+    if(guidedTiles.length<count) guidedTiles=new Uint8Array(count);
+    guidedTiles.fill(0,0,count);
+    const key=[mw,mh,w,h].join(':');
+    if(axisKey!==key) {
+      axisX0=new Int32Array(w);axisX1=new Int32Array(w);axisFx=new Float64Array(w);
+      axisY0=new Int32Array(h);axisY1=new Int32Array(h);axisFy=new Float64Array(h);
+      for(let x=0;x<w;x++){const f=Math.max(0,Math.min(mw-1,(x+.5)*mw/w-.5));axisX0[x]=Math.floor(f);axisX1[x]=Math.min(mw-1,axisX0[x]+1);axisFx[x]=f-axisX0[x];}
+      for(let y=0;y<h;y++){const f=Math.max(0,Math.min(mh-1,(y+.5)*mh/h-.5));axisY0[y]=Math.floor(f);axisY1[y]=Math.min(mh-1,axisY0[y]+1);axisFy[y]=f-axisY0[y];}
+      axisKey=key;
+    }
+    let active=0;
+    for(let y=0;y<h;y++){
+      const row0=axisY0[y]*mw,row1=axisY1[y]*mw,fy=axisFy[y];
+      const tileRow=Math.floor(y/GUIDED_TILE)*cols;
+      for(let x=0;x<w;x++){
+        const a=alpha[row0+axisX0[x]],b=alpha[row0+axisX1[x]],c=alpha[row1+axisX0[x]],d=alpha[row1+axisX1[x]],fx=axisFx[x];
+        const base=Math.fround((a*(1-fx)+b*fx)*(1-fy)+(c*(1-fx)+d*fx)*fy);
+        const idx=(y*w+x)*4;
+        out[idx]=out[idx+1]=out[idx+2]=255;
+        out[idx+3]=Math.round(Math.max(0,Math.min(1,base))*255);
+        if(base>.004&&base<.996&&Math.max(a,b,c,d)-Math.min(a,b,c,d)>.015){
+          const tile=tileRow+Math.floor(x/GUIDED_TILE);
+          if(!guidedTiles[tile]){guidedTiles[tile]=1;active++;}
+        }
       }
     }
-  }
-  if(!active)return;
-  // Dense/fully uncertain masks are cheaper as one region; same visual algorithm.
-  if(active/count>=.65){
-    refineGuidedRegion(alpha,mw,mh,guide,w,h,out,0,0,w,h,0,0,w,h,r);return;
-  }
-  const halo=2*r;
-  for(let ty=0;ty<rows;ty++)for(let tx=0;tx<cols;tx++){
-    if(!guidedTiles[ty*cols+tx])continue;
-    const l=tx*GUIDED_TILE,t=ty*GUIDED_TILE,rr=Math.min(w,l+GUIDED_TILE),bb=Math.min(h,t+GUIDED_TILE);
-    refineGuidedRegion(alpha,mw,mh,guide,w,h,out,Math.max(0,l-halo),Math.max(0,t-halo),
-      Math.min(w,rr+halo),Math.min(h,bb+halo),l,t,rr,bb,r);
+    if(!active)return;
+    // Dense/fully uncertain masks are cheaper as one region; same visual algorithm.
+    if(active/count>=.65){
+      refineGuidedRegion(alpha,mw,mh,guide,w,h,out,0,0,w,h,0,0,w,h,r);return;
+    }
+    const halo=2*r;
+    for(let ty=0;ty<rows;ty++)for(let tx=0;tx<cols;tx++){
+      if(!guidedTiles[ty*cols+tx])continue;
+      const l=tx*GUIDED_TILE,t=ty*GUIDED_TILE,rr=Math.min(w,l+GUIDED_TILE),bb=Math.min(h,t+GUIDED_TILE);
+      refineGuidedRegion(alpha,mw,mh,guide,w,h,out,Math.max(0,l-halo),Math.max(0,t-halo),
+        Math.min(w,rr+halo),Math.min(h,bb+halo),l,t,rr,bb,r);
+    }
+  } finally {
+    guidedRefineActive = false;
   }
 }
 

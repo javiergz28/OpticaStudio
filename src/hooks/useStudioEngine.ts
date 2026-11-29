@@ -22,12 +22,14 @@ import {
   type LegacyStreamHandoff,
   type ModeSwitchResult,
   type PreferredCompositorBackend,
+  type ProcessingInvalidationEvent,
   type RemoveSourceResult,
   type StudioDiagnosticsSnapshot,
 } from '../engine/studioCoordinator';
 import type { AdaptableSceneLayoutId } from '../engine/layerEditor';
 import type { AspectRatioId, ResolutionPresetId } from '../types/camera';
 import type {
+  LayerProcessing,
   LayerStyle,
   LayerTransform,
   SceneLayer,
@@ -87,6 +89,7 @@ export interface UseStudioEngineResult {
   getProject: () => StudioProject;
   getActiveCameraVideoElement: () => HTMLVideoElement | null;
   getActiveSourceRuntimeEntries: () => SourceRuntimeEntry[];
+  getActiveCompositionScenes: () => StudioScene[];
   getActiveAudioMediaTracks: () => MediaStreamTrack[];
   getDiagnosticsSnapshot: () => StudioDiagnosticsSnapshot;
   refreshDiagnostics: () => StudioDiagnosticsSnapshot;
@@ -95,6 +98,9 @@ export interface UseStudioEngineResult {
   registerFrameRenderedListener: (
     listener: ((stats: CompositorFrameStats, surface: ProgramSurfaceLike) => void) | null
   ) => void;
+  subscribeProcessingInvalidation: (
+    listener: (event: ProcessingInvalidationEvent) => void
+  ) => () => void;
 
   activateStudioMode: (handoff?: LegacyStreamHandoff) => Promise<ModeSwitchResult>;
   deactivateStudioMode: () => ModeSwitchResult;
@@ -117,6 +123,25 @@ export interface UseStudioEngineResult {
   recoverLostContextWithCanvas2d: () => { ok: boolean; reason?: string };
   setRecordingLocked: (locked: boolean) => void;
   setProcessedCameraSurface: (frame: ProcessedLayerSurface | null) => void;
+  setProcessedLayerSurface: (targetKey: string, frame: ProcessedLayerSurface | null) => void;
+  pruneProcessedLayerSurfaces: (activeTargetKeys: Set<string>) => number;
+  updateSourceSharedProcessing: (
+    sourceId: string,
+    processingPatch: Partial<LayerProcessing>,
+    options?: { historyGroupKey?: string; historyLabel?: string }
+  ) => { ok: boolean; reason?: string; source?: StudioSource };
+  updateSceneLayerProcessing: (
+    sceneId: string,
+    layerId: string,
+    processingPatch: Partial<LayerProcessing>,
+    overrideSourceProcessing?: boolean,
+    options?: { historyGroupKey?: string; historyLabel?: string }
+  ) => { ok: boolean; reason?: string; layer?: SceneLayer };
+  setSceneLayerOverrideProcessing: (
+    sceneId: string,
+    layerId: string,
+    enabled: boolean
+  ) => { ok: boolean; reason?: string; layer?: SceneLayer };
   updateSceneLayerTransform: (
     sceneId: string,
     layerId: string,
@@ -370,6 +395,12 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     return coord.sourceManager.listEntries();
   }, []);
 
+  const getActiveCompositionScenes = useCallback((): StudioScene[] => {
+    const coord = coordinatorRef.current;
+    if (!coord || coord.isDisposed()) return [];
+    return coord.getActiveCompositionScenes();
+  }, []);
+
   const getActiveAudioMediaTracks = useCallback((): MediaStreamTrack[] => {
     const coord = coordinatorRef.current;
     if (!coord || coord.isDisposed()) return [];
@@ -403,6 +434,14 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
       frameListenerRef.current = listener;
     },
     []
+  );
+
+  const subscribeProcessingInvalidation = useCallback(
+    (listener: (event: ProcessingInvalidationEvent) => void): (() => void) => {
+      const coord = ensureCoordinator();
+      return coord.subscribeProcessingInvalidation(listener);
+    },
+    [ensureCoordinator]
   );
 
   const activateStudioMode = useCallback(
@@ -500,6 +539,70 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     if (!coord || coord.isDisposed()) return;
     coord.setProcessedCameraSurface(frame);
   }, []);
+
+  const setProcessedLayerSurface = useCallback(
+    (targetKey: string, frame: ProcessedLayerSurface | null) => {
+      const coord = coordinatorRef.current;
+      if (!coord || coord.isDisposed()) return;
+      coord.setProcessedLayerSurface(targetKey, frame);
+    },
+    []
+  );
+
+  const pruneProcessedLayerSurfaces = useCallback((activeTargetKeys: Set<string>): number => {
+    const coord = coordinatorRef.current;
+    if (!coord || coord.isDisposed()) return 0;
+    return coord.pruneProcessedLayerSurfaces(activeTargetKeys);
+  }, []);
+
+  const updateSourceSharedProcessing = useCallback(
+    (
+      sourceId: string,
+      processingPatch: Partial<LayerProcessing>,
+      opts?: { historyGroupKey?: string; historyLabel?: string }
+    ) => {
+      const coord = coordinatorRef.current;
+      if (!coord || coord.isDisposed()) {
+        return { ok: false, reason: 'Coordinador no disponible.' };
+      }
+      return coord.updateSourceSharedProcessing(sourceId, processingPatch, opts);
+    },
+    []
+  );
+
+  const updateSceneLayerProcessing = useCallback(
+    (
+      sceneId: string,
+      layerId: string,
+      processingPatch: Partial<LayerProcessing>,
+      overrideSourceProcessing = true,
+      opts?: { historyGroupKey?: string; historyLabel?: string }
+    ) => {
+      const coord = coordinatorRef.current;
+      if (!coord || coord.isDisposed()) {
+        return { ok: false, reason: 'Coordinador no disponible.' };
+      }
+      return coord.updateSceneLayerProcessing(
+        sceneId,
+        layerId,
+        processingPatch,
+        overrideSourceProcessing,
+        opts
+      );
+    },
+    []
+  );
+
+  const setSceneLayerOverrideProcessing = useCallback(
+    (sceneId: string, layerId: string, enabled: boolean) => {
+      const coord = coordinatorRef.current;
+      if (!coord || coord.isDisposed()) {
+        return { ok: false, reason: 'Coordinador no disponible.' };
+      }
+      return coord.setSceneLayerOverrideProcessing(sceneId, layerId, enabled);
+    },
+    []
+  );
 
   const updateSceneLayerTransform = useCallback(
     (
@@ -757,12 +860,14 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     getProject,
     getActiveCameraVideoElement,
     getActiveSourceRuntimeEntries,
+    getActiveCompositionScenes,
     getActiveAudioMediaTracks,
     getDiagnosticsSnapshot,
     refreshDiagnostics,
     enumerateAvailableDevices,
 
     registerFrameRenderedListener,
+    subscribeProcessingInvalidation,
 
     activateStudioMode,
     deactivateStudioMode,
@@ -775,6 +880,11 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     recoverLostContextWithCanvas2d,
     setRecordingLocked,
     setProcessedCameraSurface,
+    setProcessedLayerSurface,
+    pruneProcessedLayerSurfaces,
+    updateSourceSharedProcessing,
+    updateSceneLayerProcessing,
+    setSceneLayerOverrideProcessing,
     updateSceneLayerTransform,
     updateSceneLayerStyle,
     applyAdaptableLayout,

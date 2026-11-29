@@ -109,6 +109,8 @@ export interface RenderableGraphicContent {
 export interface LayerRenderCommand {
   layerId: string;
   sourceId: string;
+  /** Clave única de caché de textura (layerId cuando existe override procesado, si no sourceId). */
+  textureCacheKey?: string;
   sourceKind: StudioSource['kind'];
   zIndex: number;
   geometry: LayerRenderGeometry;
@@ -1032,6 +1034,38 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
   private vbo: WebGLBuffer | null = null;
   private layerProgram: WebGLProgram | null = null;
   private fadeProgram: WebGLProgram | null = null;
+  private layerUniforms: {
+    u_tex: WebGLUniformLocation | null;
+    u_matrix: WebGLUniformLocation | null;
+    u_srcUvRect: WebGLUniformLocation | null;
+    u_useSolidColor: WebGLUniformLocation | null;
+    u_solidColor: WebGLUniformLocation | null;
+    u_boxSizePx: WebGLUniformLocation | null;
+    u_quadSizePx: WebGLUniformLocation | null;
+    u_quadPaddingPx: WebGLUniformLocation | null;
+    u_contentMinUv: WebGLUniformLocation | null;
+    u_contentMaxUv: WebGLUniformLocation | null;
+    u_maskShape: WebGLUniformLocation | null;
+    u_borderRadiusPx: WebGLUniformLocation | null;
+    u_borderWidthPx: WebGLUniformLocation | null;
+    u_borderColor: WebGLUniformLocation | null;
+    u_featherPx: WebGLUniformLocation | null;
+    u_renderPass: WebGLUniformLocation | null;
+    u_shadowColor: WebGLUniformLocation | null;
+    u_shadowBlurPx: WebGLUniformLocation | null;
+    u_shadowOpacity: WebGLUniformLocation | null;
+    u_hasTransparentAlpha: WebGLUniformLocation | null;
+    u_opacity: WebGLUniformLocation | null;
+    u_alphaMode: WebGLUniformLocation | null;
+  } | null = null;
+  private fadeUniforms: {
+    u_matrix: WebGLUniformLocation | null;
+    u_texA: WebGLUniformLocation | null;
+    u_texB: WebGLUniformLocation | null;
+    u_mix: WebGLUniformLocation | null;
+  } | null = null;
+  private readonly matrixScratch = new Float32Array(9);
+  private readonly fadeFullQuadMatrix = new Float32Array([2, 0, 0, 0, 2, 0, -1, -1, 1]);
 
   private sourceTextures = new Map<string, CachedWebglTexture>();
   private staticGraphicCache = new StaticGraphicRasterCache();
@@ -1146,7 +1180,42 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
 
     this.layerProgram = this.buildProgram(gl, COMPOSITOR_VERT_SRC, COMPOSITOR_FRAG_SRC);
     this.fadeProgram = this.buildProgram(gl, COMPOSITOR_VERT_SRC, BLEND_TRANSITION_FRAG_SRC);
-    if (!this.layerProgram || !this.fadeProgram) return false;
+    if (!this.layerProgram || !this.fadeProgram) {
+      this.layerUniforms = null;
+      this.fadeUniforms = null;
+      return false;
+    }
+
+    this.layerUniforms = {
+      u_tex: gl.getUniformLocation(this.layerProgram, 'u_tex'),
+      u_matrix: gl.getUniformLocation(this.layerProgram, 'u_matrix'),
+      u_srcUvRect: gl.getUniformLocation(this.layerProgram, 'u_srcUvRect'),
+      u_useSolidColor: gl.getUniformLocation(this.layerProgram, 'u_useSolidColor'),
+      u_solidColor: gl.getUniformLocation(this.layerProgram, 'u_solidColor'),
+      u_boxSizePx: gl.getUniformLocation(this.layerProgram, 'u_boxSizePx'),
+      u_quadSizePx: gl.getUniformLocation(this.layerProgram, 'u_quadSizePx'),
+      u_quadPaddingPx: gl.getUniformLocation(this.layerProgram, 'u_quadPaddingPx'),
+      u_contentMinUv: gl.getUniformLocation(this.layerProgram, 'u_contentMinUv'),
+      u_contentMaxUv: gl.getUniformLocation(this.layerProgram, 'u_contentMaxUv'),
+      u_maskShape: gl.getUniformLocation(this.layerProgram, 'u_maskShape'),
+      u_borderRadiusPx: gl.getUniformLocation(this.layerProgram, 'u_borderRadiusPx'),
+      u_borderWidthPx: gl.getUniformLocation(this.layerProgram, 'u_borderWidthPx'),
+      u_borderColor: gl.getUniformLocation(this.layerProgram, 'u_borderColor'),
+      u_featherPx: gl.getUniformLocation(this.layerProgram, 'u_featherPx'),
+      u_renderPass: gl.getUniformLocation(this.layerProgram, 'u_renderPass'),
+      u_shadowColor: gl.getUniformLocation(this.layerProgram, 'u_shadowColor'),
+      u_shadowBlurPx: gl.getUniformLocation(this.layerProgram, 'u_shadowBlurPx'),
+      u_shadowOpacity: gl.getUniformLocation(this.layerProgram, 'u_shadowOpacity'),
+      u_hasTransparentAlpha: gl.getUniformLocation(this.layerProgram, 'u_hasTransparentAlpha'),
+      u_opacity: gl.getUniformLocation(this.layerProgram, 'u_opacity'),
+      u_alphaMode: gl.getUniformLocation(this.layerProgram, 'u_alphaMode'),
+    };
+    this.fadeUniforms = {
+      u_matrix: gl.getUniformLocation(this.fadeProgram, 'u_matrix'),
+      u_texA: gl.getUniformLocation(this.fadeProgram, 'u_texA'),
+      u_texB: gl.getUniformLocation(this.fadeProgram, 'u_texB'),
+      u_mix: gl.getUniformLocation(this.fadeProgram, 'u_mix'),
+    };
 
     this.vao = gl.createVertexArray();
     this.vbo = gl.createBuffer();
@@ -1264,19 +1333,20 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     gl.useProgram(this.fadeProgram);
     gl.bindVertexArray(this.vao);
 
-    // Matriz identidad full-screen [-1..1] desde quad [0..1]
-    const fullMat = new Float32Array([2, 0, 0, 0, 2, 0, -1, -1, 1]);
-    gl.uniformMatrix3fv(gl.getUniformLocation(this.fadeProgram, 'u_matrix'), false, fullMat);
+    const fUniforms = this.fadeUniforms;
+    if (fUniforms) {
+      gl.uniformMatrix3fv(fUniforms.u_matrix, false, this.fadeFullQuadMatrix);
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, targetA.texture);
-    gl.uniform1i(gl.getUniformLocation(this.fadeProgram, 'u_texA'), 0);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, targetA.texture);
+      gl.uniform1i(fUniforms.u_texA, 0);
 
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, targetB.texture);
-    gl.uniform1i(gl.getUniformLocation(this.fadeProgram, 'u_texB'), 1);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, targetB.texture);
+      gl.uniform1i(fUniforms.u_texB, 1);
 
-    gl.uniform1f(gl.getUniformLocation(this.fadeProgram, 'u_mix'), clamp(alphaIncoming, 0, 1));
+      gl.uniform1f(fUniforms.u_mix, clamp(alphaIncoming, 0, 1));
+    }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -1319,7 +1389,8 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
 
       if (!uploadSource) continue;
 
-      const tex = this.getOrUploadTexture(cmd.sourceId, uploadSource, cmd.frameSignature, cmd.alphaMode);
+      const texKey = cmd.textureCacheKey ?? cmd.sourceId;
+      const tex = this.getOrUploadTexture(texKey, uploadSource, cmd.frameSignature, cmd.alphaMode);
       if (!tex) continue;
 
       if (hasShadow) {
@@ -1396,12 +1467,23 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     const m20 = (rotTx * 2) / outW - 1;
     const m21 = 1 - (rotTy * 2) / outH;
 
-    return new Float32Array([m00, m01, 0, m10, m11, 0, m20, m21, 1]);
+    const m = this.matrixScratch;
+    m[0] = m00;
+    m[1] = m01;
+    m[2] = 0;
+    m[3] = m10;
+    m[4] = m11;
+    m[5] = 0;
+    m[6] = m20;
+    m[7] = m21;
+    m[8] = 1;
+    return m;
   }
 
   private drawShadowQuad(cmd: LayerRenderCommand): void {
     const gl = this.gl!;
-    const prog = this.layerProgram!;
+    const u = this.layerUniforms;
+    if (!u) return;
     const pad = Math.ceil(cmd.geometry.shadowBlurPx * 2.0);
     const paddedGeometry: LayerRenderGeometry = {
       ...cmd.geometry,
@@ -1414,23 +1496,24 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     };
     const mat = this.computeClipSpaceMatrix(paddedGeometry, this.width, this.height);
 
-    gl.uniformMatrix3fv(gl.getUniformLocation(prog, 'u_matrix'), false, mat);
-    gl.uniform4f(gl.getUniformLocation(prog, 'u_srcUvRect'), 0, 0, 1, 1);
-    gl.uniform1i(gl.getUniformLocation(prog, 'u_useSolidColor'), 1);
-    gl.uniform4f(gl.getUniformLocation(prog, 'u_solidColor'), 0, 0, 0, 0);
+    gl.uniformMatrix3fv(u.u_matrix, false, mat);
+    gl.uniform4f(u.u_srcUvRect, 0, 0, 1, 1);
+    gl.uniform1i(u.u_useSolidColor, 1);
+    gl.uniform4f(u.u_solidColor, 0, 0, 0, 0);
     this.bindCommonStyleUniforms(cmd, 1, pad, paddedGeometry.layerBox.width, paddedGeometry.layerBox.height);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
   private drawSolidQuad(cmd: LayerRenderCommand, rgba: [number, number, number, number]): void {
     const gl = this.gl!;
-    const prog = this.layerProgram!;
+    const u = this.layerUniforms;
+    if (!u) return;
     const mat = this.computeClipSpaceMatrix(cmd.geometry, this.width, this.height);
 
-    gl.uniformMatrix3fv(gl.getUniformLocation(prog, 'u_matrix'), false, mat);
-    gl.uniform4f(gl.getUniformLocation(prog, 'u_srcUvRect'), 0, 0, 1, 1);
-    gl.uniform1i(gl.getUniformLocation(prog, 'u_useSolidColor'), 1);
-    gl.uniform4f(gl.getUniformLocation(prog, 'u_solidColor'), rgba[0], rgba[1], rgba[2], rgba[3]);
+    gl.uniformMatrix3fv(u.u_matrix, false, mat);
+    gl.uniform4f(u.u_srcUvRect, 0, 0, 1, 1);
+    gl.uniform1i(u.u_useSolidColor, 1);
+    gl.uniform4f(u.u_solidColor, rgba[0], rgba[1], rgba[2], rgba[3]);
     this.bindCommonStyleUniforms(cmd, 0, 0, cmd.geometry.layerBox.width, cmd.geometry.layerBox.height);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
@@ -1441,7 +1524,8 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     surface: TexImageSourceLike
   ): void {
     const gl = this.gl!;
-    const prog = this.layerProgram!;
+    const u = this.layerUniforms;
+    if (!u) return;
     const mat = this.computeClipSpaceMatrix(cmd.geometry, this.width, this.height);
 
     const srcW = surface.videoWidth || surface.naturalWidth || surface.width || 1;
@@ -1450,16 +1534,16 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.uniform1i(gl.getUniformLocation(prog, 'u_tex'), 0);
-    gl.uniformMatrix3fv(gl.getUniformLocation(prog, 'u_matrix'), false, mat);
+    gl.uniform1i(u.u_tex, 0);
+    gl.uniformMatrix3fv(u.u_matrix, false, mat);
     gl.uniform4f(
-      gl.getUniformLocation(prog, 'u_srcUvRect'),
+      u.u_srcUvRect,
       sx / srcW,
       sy / srcH,
       (sx + sw) / srcW,
       (sy + sh) / srcH
     );
-    gl.uniform1i(gl.getUniformLocation(prog, 'u_useSolidColor'), 0);
+    gl.uniform1i(u.u_useSolidColor, 0);
     this.bindCommonStyleUniforms(cmd, 0, 0, cmd.geometry.layerBox.width, cmd.geometry.layerBox.height);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
@@ -1472,7 +1556,8 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     quadHeightPx: number
   ): void {
     const gl = this.gl!;
-    const prog = this.layerProgram!;
+    const u = this.layerUniforms;
+    if (!u) return;
     const { layerBox, contentLocalRect, borderRadiusPx, borderWidthPx, featherPx, shadowBlurPx } =
       cmd.geometry;
 
@@ -1496,23 +1581,23 @@ export class Webgl2CompositorBackend implements CompositorRenderBackend {
     const [br, bg, bb, ba] = parseCssColorRgba(cmd.style.borderColor);
     const [sr, sg, sb, sa] = parseCssColorRgba(cmd.style.shadowColor);
 
-    gl.uniform2f(gl.getUniformLocation(prog, 'u_boxSizePx'), layerBox.width, layerBox.height);
-    gl.uniform2f(gl.getUniformLocation(prog, 'u_quadSizePx'), quadWidthPx, quadHeightPx);
-    gl.uniform2f(gl.getUniformLocation(prog, 'u_quadPaddingPx'), quadPadPx, quadPadPx);
-    gl.uniform2f(gl.getUniformLocation(prog, 'u_contentMinUv'), minU, minV);
-    gl.uniform2f(gl.getUniformLocation(prog, 'u_contentMaxUv'), maxU, maxV);
-    gl.uniform1i(gl.getUniformLocation(prog, 'u_maskShape'), maskInt);
-    gl.uniform1f(gl.getUniformLocation(prog, 'u_borderRadiusPx'), borderRadiusPx);
-    gl.uniform1f(gl.getUniformLocation(prog, 'u_borderWidthPx'), borderWidthPx);
-    gl.uniform4f(gl.getUniformLocation(prog, 'u_borderColor'), br, bg, bb, ba);
-    gl.uniform1f(gl.getUniformLocation(prog, 'u_featherPx'), featherPx);
-    gl.uniform1i(gl.getUniformLocation(prog, 'u_renderPass'), renderPass);
-    gl.uniform4f(gl.getUniformLocation(prog, 'u_shadowColor'), sr, sg, sb, sa);
-    gl.uniform1f(gl.getUniformLocation(prog, 'u_shadowBlurPx'), shadowBlurPx);
-    gl.uniform1f(gl.getUniformLocation(prog, 'u_shadowOpacity'), cmd.style.shadowOpacity);
-    gl.uniform1i(gl.getUniformLocation(prog, 'u_hasTransparentAlpha'), cmd.hasTransparentAlpha ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(prog, 'u_opacity'), cmd.opacity);
-    gl.uniform1i(gl.getUniformLocation(prog, 'u_alphaMode'), cmd.alphaMode === 'premultiplied' ? 1 : 0);
+    gl.uniform2f(u.u_boxSizePx, layerBox.width, layerBox.height);
+    gl.uniform2f(u.u_quadSizePx, quadWidthPx, quadHeightPx);
+    gl.uniform2f(u.u_quadPaddingPx, quadPadPx, quadPadPx);
+    gl.uniform2f(u.u_contentMinUv, minU, minV);
+    gl.uniform2f(u.u_contentMaxUv, maxU, maxV);
+    gl.uniform1i(u.u_maskShape, maskInt);
+    gl.uniform1f(u.u_borderRadiusPx, borderRadiusPx);
+    gl.uniform1f(u.u_borderWidthPx, borderWidthPx);
+    gl.uniform4f(u.u_borderColor, br, bg, bb, ba);
+    gl.uniform1f(u.u_featherPx, featherPx);
+    gl.uniform1i(u.u_renderPass, renderPass);
+    gl.uniform4f(u.u_shadowColor, sr, sg, sb, sa);
+    gl.uniform1f(u.u_shadowBlurPx, shadowBlurPx);
+    gl.uniform1f(u.u_shadowOpacity, cmd.style.shadowOpacity);
+    gl.uniform1i(u.u_hasTransparentAlpha, cmd.hasTransparentAlpha ? 1 : 0);
+    gl.uniform1f(u.u_opacity, cmd.opacity);
+    gl.uniform1i(u.u_alphaMode, cmd.alphaMode === 'premultiplied' ? 1 : 0);
   }
 
   pruneUnusedSources(activeSourceIds: Set<string>): void {
@@ -2180,6 +2265,19 @@ export class ProgramCompositor {
     this.processedSurfaces.set(layerOrSourceKey, frame);
   }
 
+  getProcessedLayerSurfaceKeys(): string[] {
+    return Array.from(this.processedSurfaces.keys());
+  }
+
+  pruneProcessedLayerSurfaces(activeKeys: Set<string>): void {
+    for (const key of Array.from(this.processedSurfaces.keys())) {
+      if (!activeKeys.has(key)) {
+        this.processedSurfaces.delete(key);
+      }
+    }
+    this.backend.pruneUnusedSources(this.getRequiredTextureCacheKeySet());
+  }
+
   /**
    * Inicia un cambio de escena conservando la misma superficie `ProgramCanvas`
    * y protegiendo las fuentes salientes durante una transición `fade`.
@@ -2233,6 +2331,23 @@ export class ProgramCompositor {
       for (const layer of this.outgoingScene.layers) ids.add(layer.sourceId);
     }
     return Array.from(ids);
+  }
+
+  private getRequiredTextureCacheKeySet(): Set<string> {
+    const keys = new Set<string>();
+    if (this.activeScene) {
+      for (const layer of this.activeScene.layers) {
+        keys.add(layer.sourceId);
+        keys.add(layer.id);
+      }
+    }
+    if (this.outgoingScene && this.activeTransition) {
+      for (const layer of this.outgoingScene.layers) {
+        keys.add(layer.sourceId);
+        keys.add(layer.id);
+      }
+    }
+    return keys;
   }
 
   // --------------------------------------------------------------------------
@@ -2398,8 +2513,9 @@ export class ProgramCompositor {
         continue;
       }
 
-      const processed =
-        this.processedSurfaces.get(layer.id) ?? this.processedSurfaces.get(source.id);
+      const layerProcessed = this.processedSurfaces.get(layer.id);
+      const processed = layerProcessed ?? this.processedSurfaces.get(source.id);
+      const textureCacheKey = layerProcessed ? layer.id : source.id;
       const availability = isSurfaceReady(source, entry, processed);
 
       let finalSurface = availability.surface;
@@ -2412,7 +2528,7 @@ export class ProgramCompositor {
       if (availability.ready) {
         const frameSig = this.computeFrameSignature(source, availability.surface, processed);
         if (availability.surface) {
-          this.lastAvailableFrames.set(source.id, {
+          this.lastAvailableFrames.set(textureCacheKey, {
             surface: availability.surface,
             width,
             height,
@@ -2421,7 +2537,8 @@ export class ProgramCompositor {
           });
         }
       } else {
-        const cached = this.lastAvailableFrames.get(source.id);
+        const cached =
+          this.lastAvailableFrames.get(textureCacheKey) ?? this.lastAvailableFrames.get(source.id);
         const canUseLastFrame =
           this.unavailableSourcePolicy === 'last-frame' &&
           cached &&
@@ -2480,6 +2597,7 @@ export class ProgramCompositor {
       commands.push({
         layerId: layer.id,
         sourceId: source.id,
+        textureCacheKey,
         sourceKind: source.kind,
         zIndex: layer.zIndex,
         geometry,
@@ -2605,10 +2723,16 @@ export class ProgramCompositor {
 
   pruneUnusedResources(): void {
     const activeIds = new Set(this.getRequiredSourceIds());
-    this.backend.pruneUnusedSources(activeIds);
+    const activeTextureKeys = this.getRequiredTextureCacheKeySet();
+    this.backend.pruneUnusedSources(activeTextureKeys);
 
+    for (const key of Array.from(this.processedSurfaces.keys())) {
+      if (!activeTextureKeys.has(key)) {
+        this.processedSurfaces.delete(key);
+      }
+    }
     for (const id of Array.from(this.lastAvailableFrames.keys())) {
-      if (!activeIds.has(id)) {
+      if (!activeTextureKeys.has(id)) {
         this.lastAvailableFrames.delete(id);
       }
     }

@@ -11,9 +11,27 @@ import {
   type StabilizationSettings,
   type VisualEffectId,
 } from '../types/camera';
-import { segmentSubjectWithAi, setAiSegmentationSource, reportAiSegmentationFailure } from './aiVision';
+import {
+  createAiVisionContext,
+  disposeAiContextState,
+  getLegacyAiVisionContext,
+  resetAiSegmentationTemporalBuffer,
+  segmentSubjectWithAi,
+  setAiSegmentationSource,
+  reportAiSegmentationFailure,
+  type AiVisionContextState,
+  type AiVisionRuntimeAdapter,
+} from './aiVision';
 import { applySubjectAlpha } from './subjectMatte';
-import { applyWebglColorFilter, applyWebglVisualEffect } from './webglEffects';
+import {
+  applyWebglColorFilter,
+  applyWebglVisualEffect,
+  createWebglEffectsContext,
+  disposeWebglEffectsContext,
+  getLegacyWebglEffectsContext,
+  type WebglEffectsBackendAdapter,
+  type WebglEffectsContextState,
+} from './webglEffects';
 
 export interface RenderPipelineOptions {
   width: number;
@@ -42,56 +60,242 @@ export interface RenderPipelineOptions {
   cameraOnlyAlpha?: boolean;
 }
 
-// Reusable offscreen buffers to prevent per-frame allocation
-let workCanvas: HTMLCanvasElement | null = null;
-let workCtx: CanvasRenderingContext2D | null = null;
-let rawCanvas: HTMLCanvasElement | null = null;
-let rawCtx: CanvasRenderingContext2D | null = null;
-let pixelCanvas: HTMLCanvasElement | null = null;
-let pixelCtx: CanvasRenderingContext2D | null = null;
-let blurCanvas: HTMLCanvasElement | null = null;
-let blurCtx: CanvasRenderingContext2D | null = null;
-let rotCanvas: HTMLCanvasElement | null = null;
-let rotCtx: CanvasRenderingContext2D | null = null;
+const STAB_W = 80;
+const STAB_H = 45;
+const SEG_W = 160;
+const SEG_H = 90;
 
-export function getAlignedRawCanvas(): HTMLCanvasElement | null {
-  return rawCanvas;
+export const MAX_BG_IMAGE_CACHE_ENTRIES = 16;
+
+export interface CanvasProcessingContextOptions {
+  webglAdapter?: WebglEffectsBackendAdapter | null;
+  aiAdapter?: AiVisionRuntimeAdapter | null;
 }
 
-function ensureBuffers(width: number, height: number) {
-  if (!workCanvas) {
-    workCanvas = document.createElement('canvas');
-    workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+export interface CanvasProcessingContextState {
+  id: string;
+  workCanvas: HTMLCanvasElement | null;
+  workCtx: CanvasRenderingContext2D | null;
+  rawCanvas: HTMLCanvasElement | null;
+  rawCtx: CanvasRenderingContext2D | null;
+  pixelCanvas: HTMLCanvasElement | null;
+  pixelCtx: CanvasRenderingContext2D | null;
+  blurCanvas: HTMLCanvasElement | null;
+  blurCtx: CanvasRenderingContext2D | null;
+  rotCanvas: HTMLCanvasElement | null;
+  rotCtx: CanvasRenderingContext2D | null;
+  effectTempCanvas: HTMLCanvasElement | null;
+  effectTempCtx: CanvasRenderingContext2D | null;
+  effectCopyBuffer: Uint8ClampedArray | null;
+  stabCanvas: HTMLCanvasElement | null;
+  stabCtx: CanvasRenderingContext2D | null;
+  stabLumA: Float32Array | null;
+  stabLumB: Float32Array | null;
+  prevStabLum: Float32Array | null;
+  stabCompX: number;
+  stabCompY: number;
+  segSampleCanvas: HTMLCanvasElement | null;
+  segSampleCtx: CanvasRenderingContext2D | null;
+  segMaskCanvas: HTMLCanvasElement | null;
+  segMaskCtx: CanvasRenderingContext2D | null;
+  segMaskImgData: ImageData | null;
+  segFgCanvas: HTMLCanvasElement | null;
+  segFgCtx: CanvasRenderingContext2D | null;
+  prevSegMask: Float32Array | null;
+  calibratedBgYCbCr: Float32Array | null;
+  requestCalibrateNextFrame: boolean;
+  prevMotionBuffer: Uint8ClampedArray | null;
+  motionSampleCanvas: HTMLCanvasElement | null;
+  motionSampleCtx: CanvasRenderingContext2D | null;
+  peakingOutImgData: ImageData | null;
+  peakingOutW: number;
+  peakingOutH: number;
+  webglContext: WebglEffectsContextState;
+  aiContext: AiVisionContextState;
+  disposed: boolean;
+}
+
+export function createCanvasProcessingContext(
+  id: string,
+  options?: CanvasProcessingContextOptions
+): CanvasProcessingContextState {
+  return {
+    id,
+    workCanvas: null,
+    workCtx: null,
+    rawCanvas: null,
+    rawCtx: null,
+    pixelCanvas: null,
+    pixelCtx: null,
+    blurCanvas: null,
+    blurCtx: null,
+    rotCanvas: null,
+    rotCtx: null,
+    effectTempCanvas: null,
+    effectTempCtx: null,
+    effectCopyBuffer: null,
+    stabCanvas: null,
+    stabCtx: null,
+    stabLumA: null,
+    stabLumB: null,
+    prevStabLum: null,
+    stabCompX: 0,
+    stabCompY: 0,
+    segSampleCanvas: null,
+    segSampleCtx: null,
+    segMaskCanvas: null,
+    segMaskCtx: null,
+    segMaskImgData: null,
+    segFgCanvas: null,
+    segFgCtx: null,
+    prevSegMask: null,
+    calibratedBgYCbCr: null,
+    requestCalibrateNextFrame: false,
+    prevMotionBuffer: null,
+    motionSampleCanvas: null,
+    motionSampleCtx: null,
+    peakingOutImgData: null,
+    peakingOutW: 0,
+    peakingOutH: 0,
+    webglContext: createWebglEffectsContext(id, options?.webglAdapter ?? null),
+    aiContext: createAiVisionContext(id, options?.aiAdapter ?? null),
+    disposed: false,
+  };
+}
+
+const legacyCanvasContext: CanvasProcessingContextState = {
+  ...createCanvasProcessingContext('legacy:primary'),
+  webglContext: getLegacyWebglEffectsContext(),
+  aiContext: getLegacyAiVisionContext(),
+};
+
+export function getLegacyCanvasProcessingContext(): CanvasProcessingContextState {
+  return legacyCanvasContext;
+}
+
+function resetCanvasDimensions(canvas: HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+export function resetCanvasProcessingState(
+  context: CanvasProcessingContextState = legacyCanvasContext
+): void {
+  resetStabilizationState(context);
+  clearBackgroundCalibration(context);
+  context.requestCalibrateNextFrame = false;
+  context.prevMotionBuffer = null;
+  resetAiSegmentationTemporalBuffer(context.aiContext);
+}
+
+export function disposeCanvasProcessingContext(
+  context: CanvasProcessingContextState
+): void {
+  resetCanvasProcessingState(context);
+  resetCanvasDimensions(context.workCanvas);
+  resetCanvasDimensions(context.rawCanvas);
+  resetCanvasDimensions(context.pixelCanvas);
+  resetCanvasDimensions(context.blurCanvas);
+  resetCanvasDimensions(context.rotCanvas);
+  resetCanvasDimensions(context.effectTempCanvas);
+  resetCanvasDimensions(context.stabCanvas);
+  resetCanvasDimensions(context.segSampleCanvas);
+  resetCanvasDimensions(context.segMaskCanvas);
+  resetCanvasDimensions(context.segFgCanvas);
+  resetCanvasDimensions(context.motionSampleCanvas);
+
+  context.workCanvas = null;
+  context.workCtx = null;
+  context.rawCanvas = null;
+  context.rawCtx = null;
+  context.pixelCanvas = null;
+  context.pixelCtx = null;
+  context.blurCanvas = null;
+  context.blurCtx = null;
+  context.rotCanvas = null;
+  context.rotCtx = null;
+  context.effectTempCanvas = null;
+  context.effectTempCtx = null;
+  context.effectCopyBuffer = null;
+  context.stabCanvas = null;
+  context.stabCtx = null;
+  context.stabLumA = null;
+  context.stabLumB = null;
+  context.prevStabLum = null;
+  context.segSampleCanvas = null;
+  context.segSampleCtx = null;
+  context.segMaskCanvas = null;
+  context.segMaskCtx = null;
+  context.segMaskImgData = null;
+  context.segFgCanvas = null;
+  context.segFgCtx = null;
+  context.prevSegMask = null;
+  context.calibratedBgYCbCr = null;
+  context.motionSampleCanvas = null;
+  context.motionSampleCtx = null;
+  context.peakingOutImgData = null;
+  context.peakingOutW = 0;
+  context.peakingOutH = 0;
+
+  disposeWebglEffectsContext(context.webglContext);
+  disposeAiContextState(context.aiContext);
+  context.disposed = true;
+}
+
+export function getAlignedRawCanvas(
+  context: CanvasProcessingContextState = legacyCanvasContext
+): HTMLCanvasElement | null {
+  return context.rawCanvas;
+}
+
+function ensureBuffers(
+  context: CanvasProcessingContextState,
+  width: number,
+  height: number
+) {
+  if (!context.workCanvas) {
+    context.workCanvas = document.createElement('canvas');
+    context.workCtx = context.workCanvas.getContext('2d', { willReadFrequently: true });
   }
-  if (workCanvas.width !== width || workCanvas.height !== height) {
-    workCanvas.width = width;
-    workCanvas.height = height;
+  if (context.workCanvas.width !== width || context.workCanvas.height !== height) {
+    context.workCanvas.width = width;
+    context.workCanvas.height = height;
   }
 
-  if (!rawCanvas) {
-    rawCanvas = document.createElement('canvas');
-    rawCtx = rawCanvas.getContext('2d');
+  if (!context.rawCanvas) {
+    context.rawCanvas = document.createElement('canvas');
+    context.rawCtx = context.rawCanvas.getContext('2d');
   }
-  if (rawCanvas.width !== width || rawCanvas.height !== height) {
-    rawCanvas.width = width;
-    rawCanvas.height = height;
-  }
-
-  if (!pixelCanvas) {
-    pixelCanvas = document.createElement('canvas');
-    pixelCtx = pixelCanvas.getContext('2d');
+  if (context.rawCanvas.width !== width || context.rawCanvas.height !== height) {
+    context.rawCanvas.width = width;
+    context.rawCanvas.height = height;
   }
 
-  if (!blurCanvas) {
-    blurCanvas = document.createElement('canvas');
-    blurCtx = blurCanvas.getContext('2d');
-  }
-  if (blurCanvas.width !== width || blurCanvas.height !== height) {
-    blurCanvas.width = width;
-    blurCanvas.height = height;
+  if (!context.pixelCanvas) {
+    context.pixelCanvas = document.createElement('canvas');
+    context.pixelCtx = context.pixelCanvas.getContext('2d');
   }
 
-  return { workCanvas, workCtx, rawCanvas, rawCtx, pixelCanvas, pixelCtx, blurCanvas, blurCtx };
+  if (!context.blurCanvas) {
+    context.blurCanvas = document.createElement('canvas');
+    context.blurCtx = context.blurCanvas.getContext('2d');
+  }
+  if (context.blurCanvas.width !== width || context.blurCanvas.height !== height) {
+    context.blurCanvas.width = width;
+    context.blurCanvas.height = height;
+  }
+
+  return {
+    workCanvas: context.workCanvas,
+    workCtx: context.workCtx,
+    rawCanvas: context.rawCanvas,
+    rawCtx: context.rawCtx,
+    pixelCanvas: context.pixelCanvas,
+    pixelCtx: context.pixelCtx,
+    blurCanvas: context.blurCanvas,
+    blurCtx: context.blurCtx,
+  };
 }
 
 export function buildCssFilterString(
@@ -185,36 +389,38 @@ export function buildCssFilterString(
   return filterStr;
 }
 
-// Stabilization inter-frame motion tracking buffers
-const STAB_W = 80;
-const STAB_H = 45;
-let stabCanvas: HTMLCanvasElement | null = null;
-let stabCtx: CanvasRenderingContext2D | null = null;
-let prevStabLum: Float32Array | null = null;
-let stabCompX = 0; // Normalized fraction of frame width
-let stabCompY = 0; // Normalized fraction of frame height
-
-export function resetStabilizationState() {
-  prevStabLum = null;
-  stabCompX = 0;
-  stabCompY = 0;
+export function resetStabilizationState(
+  context: CanvasProcessingContextState = legacyCanvasContext
+): void {
+  context.prevStabLum = null;
+  context.stabCompX = 0;
+  context.stabCompY = 0;
 }
 
 function updateStabilizationDisplacement(
+  context: CanvasProcessingContextState,
   source: HTMLVideoElement | HTMLCanvasElement,
   strength: number
 ): { compX: number; compY: number; overscan: number } {
-  if (!stabCanvas) {
-    stabCanvas = document.createElement('canvas');
-    stabCanvas.width = STAB_W;
-    stabCanvas.height = STAB_H;
-    stabCtx = stabCanvas.getContext('2d', { willReadFrequently: true });
+  if (!context.stabCanvas) {
+    context.stabCanvas = document.createElement('canvas');
+    context.stabCanvas.width = STAB_W;
+    context.stabCanvas.height = STAB_H;
+    context.stabCtx = context.stabCanvas.getContext('2d', { willReadFrequently: true });
   }
-  if (!stabCtx) return { compX: 0, compY: 0, overscan: 1 };
+  if (!context.stabCtx) return { compX: 0, compY: 0, overscan: 1 };
 
-  stabCtx.drawImage(source, 0, 0, STAB_W, STAB_H);
-  const data = stabCtx.getImageData(0, 0, STAB_W, STAB_H).data;
-  const currLum = new Float32Array(STAB_W * STAB_H);
+  const lumSize = STAB_W * STAB_H;
+  if (!context.stabLumA || context.stabLumA.length !== lumSize) {
+    context.stabLumA = new Float32Array(lumSize);
+  }
+  if (!context.stabLumB || context.stabLumB.length !== lumSize) {
+    context.stabLumB = new Float32Array(lumSize);
+  }
+
+  context.stabCtx.drawImage(source, 0, 0, STAB_W, STAB_H);
+  const data = context.stabCtx.getImageData(0, 0, STAB_W, STAB_H).data;
+  const currLum = context.prevStabLum === context.stabLumA ? context.stabLumB : context.stabLumA;
   for (let i = 0, p = 0; i < data.length; i += 4, p++) {
     currLum[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
   }
@@ -223,8 +429,9 @@ function updateStabilizationDisplacement(
   const maxShiftNorm = 0.045 * strengthNorm; // Safe overscan margin
   const overscan = 1 + maxShiftNorm * 2.1;
 
-  if (!prevStabLum) {
-    prevStabLum = currLum;
+  const prevLum = context.prevStabLum;
+  if (!prevLum) {
+    context.prevStabLum = currLum;
     return { compX: 0, compY: 0, overscan };
   }
 
@@ -248,7 +455,7 @@ function updateStabilizationDisplacement(
         const rowCurr = y * STAB_W;
         const rowPrev = (y - dy) * STAB_W;
         for (let x = roiX0; x < roiX1; x += 2) {
-          sad += Math.abs(currLum[rowCurr + x] - prevStabLum[rowPrev + (x - dx)]);
+          sad += Math.abs(currLum[rowCurr + x] - prevLum[rowPrev + (x - dx)]);
         }
       }
       if (sad < bestSad) {
@@ -271,7 +478,7 @@ function updateStabilizationDisplacement(
         const rowCurr = y * STAB_W;
         const rowPrev = (y - dy) * STAB_W;
         for (let x = roiX0; x < roiX1; x++) {
-          sad += Math.abs(currLum[rowCurr + x] - prevStabLum[rowPrev + (x - dx)]);
+          sad += Math.abs(currLum[rowCurr + x] - prevLum[rowPrev + (x - dx)]);
         }
       }
       if (sad < bestSad) {
@@ -282,7 +489,7 @@ function updateStabilizationDisplacement(
     }
   }
 
-  prevStabLum = currLum;
+  context.prevStabLum = currLum;
 
   // Compensatory shift is opposite to inter-frame motion (dx, dy)
   const deltaNormX = -bestDx / STAB_W;
@@ -291,30 +498,75 @@ function updateStabilizationDisplacement(
   // High-pass spring-damper filter: cancels shake while gently recentering on intentional pans
   const damping = 0.84;
   const gain = 0.78 * strengthNorm;
-  stabCompX = Math.max(-maxShiftNorm, Math.min(maxShiftNorm, stabCompX * damping + deltaNormX * gain));
-  stabCompY = Math.max(-maxShiftNorm, Math.min(maxShiftNorm, stabCompY * damping + deltaNormY * gain));
+  context.stabCompX = Math.max(
+    -maxShiftNorm,
+    Math.min(maxShiftNorm, context.stabCompX * damping + deltaNormX * gain)
+  );
+  context.stabCompY = Math.max(
+    -maxShiftNorm,
+    Math.min(maxShiftNorm, context.stabCompY * damping + deltaNormY * gain)
+  );
 
-  return { compX: stabCompX, compY: stabCompY, overscan };
+  return { compX: context.stabCompX, compY: context.stabCompY, overscan };
 }
-
-// Real-time Background Segmentation buffers
-const SEG_W = 160;
-const SEG_H = 90;
-let segSampleCanvas: HTMLCanvasElement | null = null;
-let segSampleCtx: CanvasRenderingContext2D | null = null;
-let segMaskCanvas: HTMLCanvasElement | null = null;
-let segMaskCtx: CanvasRenderingContext2D | null = null;
-let segFgCanvas: HTMLCanvasElement | null = null;
-let segFgCtx: CanvasRenderingContext2D | null = null;
-let prevSegMask: Float32Array | null = null;
-let calibratedBgYCbCr: Float32Array | null = null;
-let requestCalibrateNextFrame = false;
 
 const bgImageCache = new Map<string, HTMLImageElement>();
 
-function getLoadedBackgroundImage(src: string): HTMLImageElement | null {
+export function getBackgroundImageCacheSize(): number {
+  return bgImageCache.size;
+}
+
+export function clearBackgroundImageCache(): void {
+  bgImageCache.forEach((img) => {
+    try {
+      img.src = '';
+    } catch {
+      // Ignore cleanup errors
+    }
+  });
+  bgImageCache.clear();
+}
+
+export function pruneBackgroundImageCache(activeUrls?: Set<string>): void {
+  if (!activeUrls) {
+    while (bgImageCache.size > MAX_BG_IMAGE_CACHE_ENTRIES) {
+      const oldestKey = bgImageCache.keys().next().value;
+      if (typeof oldestKey !== 'string') break;
+      const oldImg = bgImageCache.get(oldestKey);
+      if (oldImg) {
+        try { oldImg.src = ''; } catch { /* ignore */ }
+      }
+      bgImageCache.delete(oldestKey);
+    }
+    return;
+  }
+
+  for (const [url, img] of bgImageCache.entries()) {
+    if (!activeUrls.has(url)) {
+      try { img.src = ''; } catch { /* ignore */ }
+      bgImageCache.delete(url);
+    }
+  }
+}
+
+export function getLoadedBackgroundImage(src: string): HTMLImageElement | null {
+  if (!src) return null;
   let img = bgImageCache.get(src);
-  if (!img) {
+  if (img) {
+    // Refresh LRU recency
+    bgImageCache.delete(src);
+    bgImageCache.set(src, img);
+  } else {
+    if (typeof Image === 'undefined') return null;
+    while (bgImageCache.size >= MAX_BG_IMAGE_CACHE_ENTRIES) {
+      const oldestKey = bgImageCache.keys().next().value;
+      if (typeof oldestKey !== 'string') break;
+      const oldImg = bgImageCache.get(oldestKey);
+      if (oldImg) {
+        try { oldImg.src = ''; } catch { /* ignore */ }
+      }
+      bgImageCache.delete(oldestKey);
+    }
     img = new Image();
     img.crossOrigin = 'anonymous';
     img.src = src;
@@ -323,13 +575,17 @@ function getLoadedBackgroundImage(src: string): HTMLImageElement | null {
   return img.complete && img.naturalWidth > 0 ? img : null;
 }
 
-export function triggerBackgroundCalibration() {
-  requestCalibrateNextFrame = true;
+export function triggerBackgroundCalibration(
+  context: CanvasProcessingContextState = legacyCanvasContext
+): void {
+  context.requestCalibrateNextFrame = true;
 }
 
-export function clearBackgroundCalibration() {
-  calibratedBgYCbCr = null;
-  prevSegMask = null;
+export function clearBackgroundCalibration(
+  context: CanvasProcessingContextState = legacyCanvasContext
+): void {
+  context.calibratedBgYCbCr = null;
+  context.prevSegMask = null;
 }
 
 function rgbToYCbCr(r: number, g: number, b: number): [number, number, number] {
@@ -340,6 +596,7 @@ function rgbToYCbCr(r: number, g: number, b: number): [number, number, number] {
 }
 
 function applyBackgroundSegmentation(
+  context: CanvasProcessingContextState,
   rawSourceCanvas: HTMLCanvasElement,
   filteredWorkCtx: CanvasRenderingContext2D,
   width: number,
@@ -347,34 +604,40 @@ function applyBackgroundSegmentation(
   bg: BackgroundSegmentationSettings,
   onCalibrated?: () => void
 ) {
-  if (!segSampleCanvas) {
-    segSampleCanvas = document.createElement('canvas');
-    segSampleCanvas.width = SEG_W;
-    segSampleCanvas.height = SEG_H;
-    segSampleCtx = segSampleCanvas.getContext('2d', { willReadFrequently: true });
+  if (!context.segSampleCanvas) {
+    context.segSampleCanvas = document.createElement('canvas');
+    context.segSampleCanvas.width = SEG_W;
+    context.segSampleCanvas.height = SEG_H;
+    context.segSampleCtx = context.segSampleCanvas.getContext('2d', { willReadFrequently: true });
   }
-  if (!segMaskCanvas) {
-    segMaskCanvas = document.createElement('canvas');
-    segMaskCanvas.width = SEG_W;
-    segMaskCanvas.height = SEG_H;
-    segMaskCtx = segMaskCanvas.getContext('2d');
+  if (!context.segMaskCanvas) {
+    context.segMaskCanvas = document.createElement('canvas');
+    context.segMaskCanvas.width = SEG_W;
+    context.segMaskCanvas.height = SEG_H;
+    context.segMaskCtx = context.segMaskCanvas.getContext('2d');
   }
-  if (!segFgCanvas) {
-    segFgCanvas = document.createElement('canvas');
-    segFgCtx = segFgCanvas.getContext('2d');
+  if (!context.segFgCanvas) {
+    context.segFgCanvas = document.createElement('canvas');
+    context.segFgCtx = context.segFgCanvas.getContext('2d');
   }
-  if (segFgCanvas.width !== width || segFgCanvas.height !== height) {
-    segFgCanvas.width = width;
-    segFgCanvas.height = height;
+  if (context.segFgCanvas.width !== width || context.segFgCanvas.height !== height) {
+    context.segFgCanvas.width = width;
+    context.segFgCanvas.height = height;
   }
 
-  if (!segFgCtx) return;
+  if (!context.segFgCtx) return;
 
   // 1. Primary path: Real-time MediaPipe Neural AI Subject Segmentation
   let maskSource: HTMLCanvasElement | null = null;
   let isAiMask = false;
-  if (bg.useAi && !requestCalibrateNextFrame) {
-    maskSource = segmentSubjectWithAi(rawSourceCanvas, bg.sensitivity, bg.edgeSoftness);
+  if (bg.useAi && !context.requestCalibrateNextFrame) {
+    maskSource = segmentSubjectWithAi(
+      rawSourceCanvas,
+      bg.sensitivity,
+      bg.edgeSoftness,
+      false,
+      context.aiContext
+    );
     if (maskSource) {
       isAiMask = true;
     }
@@ -382,42 +645,32 @@ function applyBackgroundSegmentation(
 
   // 2. Fallback / Manual Calibration path (YCbCr color separation while AI warms up or when manual mode selected)
   if (!maskSource) {
-    if (!segSampleCanvas) {
-      segSampleCanvas = document.createElement('canvas');
-      segSampleCanvas.width = SEG_W;
-      segSampleCanvas.height = SEG_H;
-      segSampleCtx = segSampleCanvas.getContext('2d', { willReadFrequently: true });
-    }
-    if (!segMaskCanvas) {
-      segMaskCanvas = document.createElement('canvas');
-      segMaskCanvas.width = SEG_W;
-      segMaskCanvas.height = SEG_H;
-      segMaskCtx = segMaskCanvas.getContext('2d');
-    }
-    if (!segSampleCtx || !segMaskCtx) return;
+    if (!context.segSampleCtx || !context.segMaskCtx || !context.segMaskCanvas) return;
 
-    segSampleCtx.drawImage(rawSourceCanvas, 0, 0, SEG_W, SEG_H);
-    const frameData = segSampleCtx.getImageData(0, 0, SEG_W, SEG_H).data;
+    context.segSampleCtx.drawImage(rawSourceCanvas, 0, 0, SEG_W, SEG_H);
+    const frameData = context.segSampleCtx.getImageData(0, 0, SEG_W, SEG_H).data;
     const totalPixels = SEG_W * SEG_H;
 
-    if (requestCalibrateNextFrame) {
-      requestCalibrateNextFrame = false;
-      calibratedBgYCbCr = new Float32Array(totalPixels * 3);
+    if (context.requestCalibrateNextFrame) {
+      context.requestCalibrateNextFrame = false;
+      if (!context.calibratedBgYCbCr || context.calibratedBgYCbCr.length !== totalPixels * 3) {
+        context.calibratedBgYCbCr = new Float32Array(totalPixels * 3);
+      }
       for (let i = 0, p = 0; i < frameData.length; i += 4, p += 3) {
         const [y, cb, cr] = rgbToYCbCr(frameData[i], frameData[i + 1], frameData[i + 2]);
-        calibratedBgYCbCr[p] = y;
-        calibratedBgYCbCr[p + 1] = cb;
-        calibratedBgYCbCr[p + 2] = cr;
+        context.calibratedBgYCbCr[p] = y;
+        context.calibratedBgYCbCr[p + 1] = cb;
+        context.calibratedBgYCbCr[p + 2] = cr;
       }
       onCalibrated?.();
     }
 
-    if (!prevSegMask || prevSegMask.length !== totalPixels) {
-      prevSegMask = new Float32Array(totalPixels);
+    if (!context.prevSegMask || context.prevSegMask.length !== totalPixels) {
+      context.prevSegMask = new Float32Array(totalPixels);
     }
 
     const perimeterPalette: [number, number, number][] = [];
-    if (!calibratedBgYCbCr) {
+    if (!context.calibratedBgYCbCr) {
       const sampleStep = 4;
       for (let x = 0; x < SEG_W; x += sampleStep) {
         const idxTop = x * 4;
@@ -439,8 +692,13 @@ function applyBackgroundSegmentation(
 
     const sensNorm = bg.sensitivity / 100;
     const distThreshold = 46 - sensNorm * 28;
-    const maskImg = segMaskCtx.createImageData(SEG_W, SEG_H);
+    if (!context.segMaskImgData || context.segMaskImgData.width !== SEG_W || context.segMaskImgData.height !== SEG_H) {
+      context.segMaskImgData = context.segMaskCtx.createImageData(SEG_W, SEG_H);
+    }
+    const maskImg = context.segMaskImgData;
     const mData = maskImg.data;
+    const calibrated = context.calibratedBgYCbCr;
+    const prevMask = context.prevSegMask;
 
     for (let y = 0; y < SEG_H; y++) {
       const ny = y / SEG_H;
@@ -452,11 +710,11 @@ function applyBackgroundSegmentation(
 
         let fgLikelihood = 0;
 
-        if (calibratedBgYCbCr) {
+        if (calibrated) {
           const b3 = pIdx * 3;
-          const dy = py - calibratedBgYCbCr[b3];
-          const dcb = pcb - calibratedBgYCbCr[b3 + 1];
-          const dcr = pcr - calibratedBgYCbCr[b3 + 2];
+          const dy = py - calibrated[b3];
+          const dcb = pcb - calibrated[b3 + 1];
+          const dcr = pcr - calibrated[b3 + 2];
           const dist = Math.sqrt(0.28 * dy * dy + 1.45 * dcb * dcb + 1.45 * dcr * dcr);
           fgLikelihood = Math.max(0, Math.min(1, (dist - distThreshold * 0.55) / (distThreshold * 0.85)));
         } else {
@@ -489,8 +747,8 @@ function applyBackgroundSegmentation(
           fgLikelihood = Math.max(0, Math.min(1, (combined - (0.48 - sensNorm * 0.25)) * 2.4));
         }
 
-        const smoothed = prevSegMask[pIdx] * 0.44 + fgLikelihood * 0.56;
-        prevSegMask[pIdx] = smoothed;
+        const smoothed = prevMask[pIdx] * 0.44 + fgLikelihood * 0.56;
+        prevMask[pIdx] = smoothed;
 
         const alpha = Math.round(Math.max(0, Math.min(1, smoothed)) * 255);
         mData[i4] = 255;
@@ -500,24 +758,25 @@ function applyBackgroundSegmentation(
       }
     }
 
-    segMaskCtx.putImageData(maskImg, 0, 0);
-    maskSource = segMaskCanvas;
+    context.segMaskCtx.putImageData(maskImg, 0, 0);
+    maskSource = context.segMaskCanvas;
   }
 
   // Copy filtered foreground frame into segFgCanvas and apply feathered alpha mask
-  segFgCtx.save();
-  segFgCtx.clearRect(0, 0, width, height);
-  segFgCtx.drawImage(filteredWorkCtx.canvas, 0, 0);
-  segFgCtx.globalCompositeOperation = 'destination-in';
+  const fgCtx = context.segFgCtx;
+  fgCtx.save();
+  fgCtx.clearRect(0, 0, width, height);
+  fgCtx.drawImage(filteredWorkCtx.canvas, 0, 0);
+  fgCtx.globalCompositeOperation = 'destination-in';
   const maxFeather = isAiMask ? 4.5 : 8;
   const featherPx = (bg.edgeSoftness / 100) * maxFeather;
   if (featherPx > 0.4) {
-    segFgCtx.filter = `blur(${featherPx.toFixed(1)}px)`;
+    fgCtx.filter = `blur(${featherPx.toFixed(1)}px)`;
   }
-  segFgCtx.imageSmoothingEnabled = true;
-  segFgCtx.imageSmoothingQuality = 'high';
-  segFgCtx.drawImage(maskSource, 0, 0, width, height);
-  segFgCtx.restore();
+  fgCtx.imageSmoothingEnabled = true;
+  fgCtx.imageSmoothingQuality = 'high';
+  fgCtx.drawImage(maskSource, 0, 0, width, height);
+  fgCtx.restore();
 
   // Draw replacement background into filteredWorkCtx
   filteredWorkCtx.save();
@@ -525,7 +784,7 @@ function applyBackgroundSegmentation(
     filteredWorkCtx.fillStyle = bg.solidColor;
     filteredWorkCtx.fillRect(0, 0, width, height);
   } else if (bg.mode === 'blur') {
-    const { blurCanvas: bC, blurCtx: bCtx } = ensureBuffers(width, height);
+    const { blurCanvas: bC, blurCtx: bCtx } = ensureBuffers(context, width, height);
     if (bC && bCtx) {
       bCtx.save();
       bCtx.clearRect(0, 0, width, height);
@@ -565,7 +824,7 @@ function applyBackgroundSegmentation(
   }
 
   // Composite segmented foreground person on top
-  filteredWorkCtx.drawImage(segFgCanvas, 0, 0);
+  filteredWorkCtx.drawImage(context.segFgCanvas, 0, 0);
   filteredWorkCtx.restore();
 }
 
@@ -716,10 +975,11 @@ export function applyFullColorGrade(
   filterId: FilterPresetId,
   adjustments: ColorAdjustments,
   width: number,
-  height: number
+  height: number,
+  webglContext: WebglEffectsContextState = getLegacyWebglEffectsContext()
 ) {
   // Primary GPU WebGL2 LUT + Split-Tone + Film Curve shader
-  if (applyWebglColorFilter(srcCanvas, dstCtx, filterId, adjustments, width, height)) {
+  if (applyWebglColorFilter(srcCanvas, dstCtx, filterId, adjustments, width, height, webglContext)) {
     return;
   }
 
@@ -733,7 +993,19 @@ export function applyFullColorGrade(
   dstCtx.restore();
 }
 
+function getEffectCopyBuffer(
+  context: CanvasProcessingContextState,
+  data: Uint8ClampedArray
+): Uint8ClampedArray {
+  if (!context.effectCopyBuffer || context.effectCopyBuffer.length !== data.length) {
+    context.effectCopyBuffer = new Uint8ClampedArray(data.length);
+  }
+  context.effectCopyBuffer.set(data);
+  return context.effectCopyBuffer;
+}
+
 function applyPixelVisualEffect(
+  context: CanvasProcessingContextState,
   srcCtx: CanvasRenderingContext2D,
   dstCtx: CanvasRenderingContext2D,
   effectId: VisualEffectId,
@@ -749,7 +1021,7 @@ function applyPixelVisualEffect(
   }
 
   // GPU WebGL2 accelerated path (full native resolution at 60fps)
-  if (applyWebglVisualEffect(srcCtx.canvas, dstCtx, effectId, width, height, intensity)) {
+  if (applyWebglVisualEffect(srcCtx.canvas, dstCtx, effectId, width, height, intensity, context.webglContext)) {
     return;
   }
 
@@ -794,7 +1066,7 @@ function applyPixelVisualEffect(
     const block = Math.max(4, Math.round(6 + strength * 26));
     const smallW = Math.max(8, Math.floor(width / block));
     const smallH = Math.max(8, Math.floor(height / block));
-    const { pixelCanvas: pC, pixelCtx: pCtx } = ensureBuffers(width, height);
+    const { pixelCanvas: pC, pixelCtx: pCtx } = ensureBuffers(context, width, height);
     if (pC && pCtx) {
       pC.width = smallW;
       pC.height = smallH;
@@ -836,7 +1108,6 @@ function applyPixelVisualEffect(
   }
 
   // Pixel-buffer based shaders (Thermal, Night Vision, VHS, Sketch)
-  // Downscale slightly for high-intensity pixel shaders if resolution > 960px to keep 60fps silky smooth
   const imgData = srcCtx.getImageData(0, 0, width, height);
   const data = imgData.data;
 
@@ -899,7 +1170,7 @@ function applyPixelVisualEffect(
 
   if (effectId === 'vhs-retro') {
     const shift = Math.max(2, Math.round(3 + strength * 9));
-    const copy = new Uint8ClampedArray(data);
+    const copy = getEffectCopyBuffer(context, data);
     for (let y = 0; y < height; y++) {
       // Occasional subtle horizontal jitter line
       const jitter = y % 47 === 0 ? Math.round((Math.random() - 0.5) * shift * 2) : 0;
@@ -935,7 +1206,7 @@ function applyPixelVisualEffect(
   }
 
   if (effectId === 'sketch-ink') {
-    const copy = new Uint8ClampedArray(data);
+    const copy = getEffectCopyBuffer(context, data);
     const threshold = 240 - strength * 80;
     for (let y = 1; y < height - 1; y++) {
       for (let x = 1; x < width - 1; x++) {
@@ -967,8 +1238,11 @@ export function renderCameraFrame(
   options: RenderPipelineOptions,
   screenSource?: { el: HTMLVideoElement; w: number; h: number } | null,
   onBackgroundCalibrated?: () => void,
-  dualCamSource?: { el: HTMLVideoElement; w: number; h: number; mirror: boolean } | null
+  dualCamSource?: { el: HTMLVideoElement; w: number; h: number; mirror: boolean } | null,
+  context: CanvasProcessingContextState = legacyCanvasContext
 ) {
+  if (context.disposed) return false;
+
   const {
     width,
     height,
@@ -992,9 +1266,13 @@ export function renderCameraFrame(
   const effectId = transparentRequested && geometricEffects.includes(requestedEffectId) ? 'none' : requestedEffectId;
   const streamIdentity = 'srcObject' in primarySource && primarySource.srcObject && typeof primarySource.srcObject === 'object'
     ? primarySource.srcObject : primarySource;
-  setAiSegmentationSource(streamIdentity, [primaryW, primaryH, width, height, mirror, flipVertical, rotation, fitMode, zoom, panX, panY].join(':'));
+  setAiSegmentationSource(
+    streamIdentity,
+    [primaryW, primaryH, width, height, mirror, flipVertical, rotation, fitMode, zoom, panX, panY].join(':'),
+    context.aiContext
+  );
   let transparentMask: HTMLCanvasElement | null = null;
-  const { workCanvas: wC, workCtx: wCtx, rawCanvas: rC, rawCtx: rCtx } = ensureBuffers(width, height);
+  const { workCanvas: wC, workCtx: wCtx, rawCanvas: rC, rawCtx: rCtx } = ensureBuffers(context, width, height);
   if (!wC || !wCtx || !rC || !rCtx) return false;
   dstCtx.clearRect(0, 0, width, height);
 
@@ -1006,22 +1284,22 @@ export function renderCameraFrame(
     const swapDims = rotation === 90 || rotation === 270;
     effW = swapDims ? primaryH : primaryW;
     effH = swapDims ? primaryW : primaryH;
-    if (!rotCanvas) {
-      rotCanvas = document.createElement('canvas');
-      rotCtx = rotCanvas.getContext('2d');
+    if (!context.rotCanvas) {
+      context.rotCanvas = document.createElement('canvas');
+      context.rotCtx = context.rotCanvas.getContext('2d');
     }
-    if (rotCanvas.width !== effW || rotCanvas.height !== effH) {
-      rotCanvas.width = effW;
-      rotCanvas.height = effH;
+    if (context.rotCanvas.width !== effW || context.rotCanvas.height !== effH) {
+      context.rotCanvas.width = effW;
+      context.rotCanvas.height = effH;
     }
-    if (rotCtx) {
-      rotCtx.save();
-      rotCtx.clearRect(0, 0, effW, effH);
-      rotCtx.translate(effW / 2, effH / 2);
-      rotCtx.rotate((rotation * Math.PI) / 180);
-      rotCtx.drawImage(primarySource, -primaryW / 2, -primaryH / 2, primaryW, primaryH);
-      rotCtx.restore();
-      effectiveSource = rotCanvas;
+    if (context.rotCtx) {
+      context.rotCtx.save();
+      context.rotCtx.clearRect(0, 0, effW, effH);
+      context.rotCtx.translate(effW / 2, effH / 2);
+      context.rotCtx.rotate((rotation * Math.PI) / 180);
+      context.rotCtx.drawImage(primarySource, -primaryW / 2, -primaryH / 2, primaryW, primaryH);
+      context.rotCtx.restore();
+      effectiveSource = context.rotCanvas;
     }
   }
 
@@ -1030,15 +1308,15 @@ export function renderCameraFrame(
   let stabY = 0;
   let stabOverscan = 1;
   if (stabilization.enabled) {
-    const res = updateStabilizationDisplacement(effectiveSource, stabilization.strength);
+    const res = updateStabilizationDisplacement(context, effectiveSource, stabilization.strength);
     stabX = res.compX;
     stabY = res.compY;
     stabOverscan = res.overscan;
-  } else if (prevStabLum !== null) {
-    resetStabilizationState();
+  } else if (context.prevStabLum !== null) {
+    resetStabilizationState(context);
   }
 
-  // 1. Render primary camera into raw buffer (unfiltered, transformed, stabilized)
+  // 1. Render primary source into raw buffer (unfiltered, transformed, stabilized)
   rCtx.clearRect(0, 0, width, height);
   drawSourceTransformed(
     rCtx,
@@ -1058,19 +1336,41 @@ export function renderCameraFrame(
     stabOverscan
   );
 
-  // 2. Render filtered camera into work buffer (GPU WebGL2 LUT + Split-Tone + Adjustments)
-  applyFullColorGrade(rC, wCtx, filterId, adjustments, width, height);
+  // 2. Render filtered source into work buffer (GPU WebGL2 LUT + Split-Tone + Adjustments)
+  applyFullColorGrade(rC, wCtx, filterId, adjustments, width, height, context.webglContext);
 
   // 2b. Real-time Foreground Segmentation & Background Replacement
   if (transparentRequested) {
-    requestCalibrateNextFrame = false;
-    transparentMask = segmentSubjectWithAi(rC, background.sensitivity, background.edgeSoftness, true);
-  } else if (background.mode !== 'transparent' && (background.mode !== 'none' || requestCalibrateNextFrame)) {
-    if (background.mode === 'none' && requestCalibrateNextFrame) {
+    context.requestCalibrateNextFrame = false;
+    transparentMask = segmentSubjectWithAi(
+      rC,
+      background.sensitivity,
+      background.edgeSoftness,
+      true,
+      context.aiContext
+    );
+  } else if (background.mode !== 'transparent' && (background.mode !== 'none' || context.requestCalibrateNextFrame)) {
+    if (background.mode === 'none' && context.requestCalibrateNextFrame) {
       // Allow pre-calibrating empty background even before turning mode on
-      applyBackgroundSegmentation(rC, wCtx, width, height, { ...background, mode: 'blur' }, onBackgroundCalibrated);
+      applyBackgroundSegmentation(
+        context,
+        rC,
+        wCtx,
+        width,
+        height,
+        { ...background, mode: 'blur' },
+        onBackgroundCalibrated
+      );
     } else {
-      applyBackgroundSegmentation(rC, wCtx, width, height, background, onBackgroundCalibrated);
+      applyBackgroundSegmentation(
+        context,
+        rC,
+        wCtx,
+        width,
+        height,
+        background,
+        onBackgroundCalibrated
+      );
     }
   }
 
@@ -1094,60 +1394,72 @@ export function renderCameraFrame(
 
     // Draw filtered/effected camera in PiP window unless 'screen-only' mode is active
     if (options.screenLayout !== 'screen-only') {
-    const pipW = Math.round(width * (options.pipSizeRatio ?? 0.24));
-    const pipH = Math.round(pipW * (height / width));
-    const margin = Math.round(width * 0.025);
-    const corner = options.pipCorner ?? 'bottom-right';
-    const pipX = corner.includes('right') ? width - pipW - margin : margin;
-    const pipY = corner.includes('bottom') ? height - pipH - margin : margin;
+      const pipW = Math.round(width * (options.pipSizeRatio ?? 0.24));
+      const pipH = Math.round(pipW * (height / width));
+      const margin = Math.round(width * 0.025);
+      const corner = options.pipCorner ?? 'bottom-right';
+      const pipX = corner.includes('right') ? width - pipW - margin : margin;
+      const pipY = corner.includes('bottom') ? height - pipH - margin : margin;
 
-    // Process effect into a temporary draw if needed
-    dstCtx.save();
-    dstCtx.shadowColor = 'rgba(0,0,0,0.55)';
-    dstCtx.shadowBlur = 24;
-    dstCtx.beginPath();
-    if (options.pipCircular) {
-      const size = Math.min(pipW, pipH);
-      const cx = pipX + pipW / 2;
-      const cy = pipY + pipH / 2;
-      dstCtx.arc(cx, cy, size / 2, 0, Math.PI * 2);
-    } else {
-      dstCtx.roundRect(pipX, pipY, pipW, pipH, 14);
-    }
-    dstCtx.clip();
-
-    if (effectId === 'none') {
-      dstCtx.drawImage(wC, 0, 0, width, height, pipX, pipY, pipW, pipH);
-    } else {
-      // Apply effect to work canvas then draw into PiP
-      const tempC = document.createElement('canvas');
-      tempC.width = width;
-      tempC.height = height;
-      const tempCtx = tempC.getContext('2d');
-      if (tempCtx) {
-        applyPixelVisualEffect(wCtx, tempCtx, effectId, width, height, adjustments.effectIntensity);
-        dstCtx.drawImage(tempC, 0, 0, width, height, pipX, pipY, pipW, pipH);
+      dstCtx.save();
+      dstCtx.shadowColor = 'rgba(0,0,0,0.55)';
+      dstCtx.shadowBlur = 24;
+      dstCtx.beginPath();
+      if (options.pipCircular) {
+        const size = Math.min(pipW, pipH);
+        const cx = pipX + pipW / 2;
+        const cy = pipY + pipH / 2;
+        dstCtx.arc(cx, cy, size / 2, 0, Math.PI * 2);
+      } else {
+        dstCtx.roundRect(pipX, pipY, pipW, pipH, 14);
       }
-    }
-    dstCtx.restore();
+      dstCtx.clip();
 
-    // Crisp PiP border
-    dstCtx.save();
-    dstCtx.strokeStyle = 'rgba(255,255,255,0.28)';
-    dstCtx.lineWidth = 2;
-    dstCtx.beginPath();
-    if (options.pipCircular) {
-      const size = Math.min(pipW, pipH);
-      dstCtx.arc(pipX + pipW / 2, pipY + pipH / 2, size / 2, 0, Math.PI * 2);
-    } else {
-      dstCtx.roundRect(pipX, pipY, pipW, pipH, 14);
-    }
-    dstCtx.stroke();
-    dstCtx.restore();
+      if (effectId === 'none') {
+        dstCtx.drawImage(wC, 0, 0, width, height, pipX, pipY, pipW, pipH);
+      } else {
+        // Reuse context.effectTempCanvas to eliminate per-frame canvas allocation
+        if (!context.effectTempCanvas) {
+          context.effectTempCanvas = document.createElement('canvas');
+          context.effectTempCtx = context.effectTempCanvas.getContext('2d');
+        }
+        if (context.effectTempCanvas.width !== width || context.effectTempCanvas.height !== height) {
+          context.effectTempCanvas.width = width;
+          context.effectTempCanvas.height = height;
+        }
+        if (context.effectTempCtx) {
+          context.effectTempCtx.clearRect(0, 0, width, height);
+          applyPixelVisualEffect(
+            context,
+            wCtx,
+            context.effectTempCtx,
+            effectId,
+            width,
+            height,
+            adjustments.effectIntensity
+          );
+          dstCtx.drawImage(context.effectTempCanvas, 0, 0, width, height, pipX, pipY, pipW, pipH);
+        }
+      }
+      dstCtx.restore();
+
+      // Crisp PiP border
+      dstCtx.save();
+      dstCtx.strokeStyle = 'rgba(255,255,255,0.28)';
+      dstCtx.lineWidth = 2;
+      dstCtx.beginPath();
+      if (options.pipCircular) {
+        const size = Math.min(pipW, pipH);
+        dstCtx.arc(pipX + pipW / 2, pipY + pipH / 2, size / 2, 0, Math.PI * 2);
+      } else {
+        dstCtx.roundRect(pipX, pipY, pipW, pipH, 14);
+      }
+      dstCtx.stroke();
+      dstCtx.restore();
     }
   } else {
-    // Standard full-frame camera output
-    applyPixelVisualEffect(wCtx, dstCtx, effectId, width, height, adjustments.effectIntensity);
+    // Standard full-frame source output
+    applyPixelVisualEffect(context, wCtx, dstCtx, effectId, width, height, adjustments.effectIntensity);
 
     // Selective Focus Area (Depth-of-Field Bokeh) & Manual Focus Rack Defocus
     const { focus } = options;
@@ -1156,7 +1468,7 @@ export function renderCameraFrame(
     const outerBlurPx = (focus.apertureBlur / 100) * 14;
 
     if (outerBlurPx > 0.3 || manualRackDefocus > 0.3) {
-      const { blurCanvas: bC, blurCtx: bCtx } = ensureBuffers(width, height);
+      const { blurCanvas: bC, blurCtx: bCtx } = ensureBuffers(context, width, height);
       if (bC && bCtx) {
         // Apply global manual rack defocus if lens is pulled away from subject focal plane
         if (manualRackDefocus > 0.3) {
@@ -1311,7 +1623,7 @@ export function renderCameraFrame(
       applySubjectAlpha(dstCtx, transparentMask, width, height, background.edgeSoftness);
       return true;
     } catch (error) {
-      reportAiSegmentationFailure(error);
+      reportAiSegmentationFailure(error, context.aiContext);
       dstCtx.clearRect(0, 0, width, height);
       dstCtx.drawImage(wC, 0, 0, width, height);
       return false;
@@ -1423,46 +1735,47 @@ export function computeHistogram(ctx: CanvasRenderingContext2D, width: number, h
   return { r, g, b, l };
 }
 
-let prevMotionBuffer: Uint8ClampedArray | null = null;
-let motionSampleCanvas: HTMLCanvasElement | null = null;
-let motionSampleCtx: CanvasRenderingContext2D | null = null;
-
-export function computeMotionScore(sourceCanvas: HTMLCanvasElement): number {
+export function computeMotionScore(
+  sourceCanvas: HTMLCanvasElement,
+  context: CanvasProcessingContextState = legacyCanvasContext
+): number {
   const sw = 64;
   const sh = 36;
-  if (!motionSampleCanvas) {
-    motionSampleCanvas = document.createElement('canvas');
-    motionSampleCanvas.width = sw;
-    motionSampleCanvas.height = sh;
-    motionSampleCtx = motionSampleCanvas.getContext('2d', { willReadFrequently: true });
+  if (!context.motionSampleCanvas) {
+    context.motionSampleCanvas = document.createElement('canvas');
+    context.motionSampleCanvas.width = sw;
+    context.motionSampleCanvas.height = sh;
+    context.motionSampleCtx = context.motionSampleCanvas.getContext('2d', { willReadFrequently: true });
   }
-  if (!motionSampleCtx) return 0;
+  if (!context.motionSampleCtx) return 0;
 
-  motionSampleCtx.drawImage(sourceCanvas, 0, 0, sw, sh);
-  const curr = motionSampleCtx.getImageData(0, 0, sw, sh).data;
+  context.motionSampleCtx.drawImage(sourceCanvas, 0, 0, sw, sh);
+  const curr = context.motionSampleCtx.getImageData(0, 0, sw, sh).data;
 
-  if (!prevMotionBuffer || prevMotionBuffer.length !== curr.length) {
-    prevMotionBuffer = new Uint8ClampedArray(curr);
+  if (!context.prevMotionBuffer || context.prevMotionBuffer.length !== curr.length) {
+    context.prevMotionBuffer = new Uint8ClampedArray(curr);
     return 0;
   }
 
   let changedPixels = 0;
   const totalPixels = sw * sh;
+  const prev = context.prevMotionBuffer;
   for (let i = 0; i < curr.length; i += 4) {
     const l1 = 0.3 * curr[i] + 0.59 * curr[i + 1] + 0.11 * curr[i + 2];
-    const l2 = 0.3 * prevMotionBuffer[i] + 0.59 * prevMotionBuffer[i + 1] + 0.11 * prevMotionBuffer[i + 2];
+    const l2 = 0.3 * prev[i] + 0.59 * prev[i + 1] + 0.11 * prev[i + 2];
     if (Math.abs(l1 - l2) > 22) {
       changedPixels++;
     }
   }
 
-  prevMotionBuffer.set(curr);
+  prev.set(curr);
   return Math.min(100, Math.round((changedPixels / totalPixels) * 100 * 2.5));
 }
 
 export function renderFocusPeakingOverlay(
   srcCanvas: HTMLCanvasElement,
-  overlayCanvas: HTMLCanvasElement
+  overlayCanvas: HTMLCanvasElement,
+  context: CanvasProcessingContextState = legacyCanvasContext
 ) {
   const w = 320;
   const h = Math.round((srcCanvas.height / srcCanvas.width) * w) || 180;
@@ -1476,8 +1789,14 @@ export function renderFocusPeakingOverlay(
   ctx.drawImage(srcCanvas, 0, 0, w, h);
   const img = ctx.getImageData(0, 0, w, h);
   const d = img.data;
-  const out = ctx.createImageData(w, h);
+  if (!context.peakingOutImgData || context.peakingOutW !== w || context.peakingOutH !== h) {
+    context.peakingOutImgData = ctx.createImageData(w, h);
+    context.peakingOutW = w;
+    context.peakingOutH = h;
+  }
+  const out = context.peakingOutImgData;
   const o = out.data;
+  o.fill(0);
 
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
