@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P03-A aprobado físicamente. CP-P03-B implementado, corregido y validado técnicamente en macOS ARM64 (131/131 y arnés Electron); instalado, pendiente aceptación física. CP-P03-C no iniciado.
+> **Estado actual:** CP-P03-A y B aprobados en sus pruebas físicas. Incidencia adicional de cambio de cámara iPhone: CP-P03-B1 correctivo pendiente; C no iniciado.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -980,3 +980,10 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 
 - El usuario confirmó expresamente las tres pruebas de la reinstalación: restablecimiento del zoom digital, centrado del encuadre de capa y estabilidad al alternar Estudio/Filtros/Galería. La incidencia reportada no se reprodujo en estas pruebas de B reinstalada; no se atribuye una causa de código no demostrada.
 - CP-P03-B conserva su validación técnica ARM64 (131/131 y C3 ELECTRON PASS). La aceptación física completa de las siete pruebas de B sigue pendiente de confirmación explícita; no iniciar C ni rotar el respaldo temporal del perfil hasta obtenerla.
+
+### Aprobación física CP-P03-B e incidencia adicional de cámara — 2026-11-29
+
+- El usuario aprobó todas las pruebas físicas de B, incluidas las seis pendientes, y las tres pruebas de recuperación. Se preserva la base funcional 25112f1, 131/131 pruebas y arnés Electron.
+- Respaldo rotado a Perfil-anterior único, anterior trasladado reversiblemente a Papelera.
+- Nueva incidencia: iPhone no aparece o no cambia en selector de cámara. system_profiler SPCameraDataType detecta FaceTime HD e iPhone. App.refreshDevices solo se ejecuta puntualmente; falta escucha devicechange en App y refresco fiable tras permiso Studio. CameraViewport.onSelectVideoDevice llama a startCameraStream Legacy incluso en Studio; SidebarControls cambia selectedVideoId pero no la fuente real en Studio. No se ha probado aún getUserMedia del iPhone en Electron real; no atribuir toda la incidencia a un único motivo.
+- CP-P03-B1 correctivo antes de C: descubrimiento de cámaras reales, selección y reemplazo seguro de fuente camera en Studio, preservación de escenas/identidad/audio, actualización al conectar/desconectar, verificación física Mac/iPhone. Revisar compatibilidad nativa Continuity Camera y necesidad de NSCameraUseContinuityCameraDeviceType sin cambiar permisos indiscriminadamente. Sin rediseño ni implementación C.
