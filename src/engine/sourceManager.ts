@@ -1354,9 +1354,12 @@ export class SourceManager {
       entry.details.effectiveSettings = settings;
       entry.details.capabilities = capabilities;
       entry.details.activeTrackLabel = resolvedTrackLabel;
-      if (settings?.width && settings.width > 0) entry.state.intrinsicWidth = settings.width;
-      if (settings?.height && settings.height > 0) entry.state.intrinsicHeight = settings.height;
-      if (settings?.frameRate && settings.frameRate > 0) entry.state.activeFps = settings.frameRate;
+      const videoWidth = candidateVideoEl?.videoWidth ?? 0;
+      const videoHeight = candidateVideoEl?.videoHeight ?? 0;
+      const hasFrameSize = videoWidth > 0 && videoHeight > 0;
+      entry.state.intrinsicWidth = hasFrameSize ? videoWidth : Math.max(0, settings?.width ?? 0);
+      entry.state.intrinsicHeight = hasFrameSize ? videoHeight : Math.max(0, settings?.height ?? 0);
+      entry.state.activeFps = Math.max(0, settings?.frameRate ?? 0);
 
       this.registerTrackOwnership(entry, videoTrack, 'device-disconnected');
       this.transitionState(entry, 'live', {

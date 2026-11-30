@@ -1335,7 +1335,9 @@ test('24. CP-P03-B1: switchCameraDevice realiza swap transaccional con rollback 
       id: `track-${reqExact}-${h.userMediaCalls.length}`,
       kind: 'video',
       label,
-      settings: { deviceId: reqExact, width: 1920, height: 1080, frameRate: 30 },
+      settings: reqExact === 'iphone-cam'
+        ? { deviceId: reqExact }
+        : { deviceId: reqExact, width: 1920, height: 1080, frameRate: 30 },
     });
     customTracks.push(t);
     return new MockMediaStream(`stream-${reqExact}-${h.userMediaCalls.length}`, [t]);
@@ -1375,9 +1377,40 @@ test('24. CP-P03-B1: switchCameraDevice realiza swap transaccional con rollback 
   assert.equal(successSwap.entry.state.status, 'live');
   assert.equal(successSwap.entry.details.effectiveSettings?.deviceId, 'iphone-cam');
   assert.equal(successSwap.entry.details.activeTrackLabel, 'iPhone Camera');
+  assert.equal(successSwap.entry.state.intrinsicWidth, 0);
+  assert.equal(successSwap.entry.state.intrinsicHeight, 0);
+  assert.equal(successSwap.entry.state.activeFps, 0);
   assert.equal(faceTimeTrack.stopCount, 1);
   assert.equal(events.includes('reconnected'), true);
 
   sm.disposeAll();
 });
 
+
+test('camera swap uses portrait frame dimensions when track settings report landscape', async () => {
+  const h = createTestHarness();
+  const sm = h.createManager();
+  const camera = makeCameraSource('src_portrait_swap', { deviceId: 'facetime-hd' });
+  await sm.acquireSource(camera, 'scene_main');
+
+  h.setUserMediaImpl(async () => new MockMediaStream('portrait_stream', [
+    new MockMediaTrack({
+      id: 'portrait_track',
+      kind: 'video',
+      settings: { deviceId: 'iphone-cam', width: 1920, height: 1080, frameRate: 30 },
+    }),
+  ]));
+  const attachStreamToVideo = h.mediaElements.attachStreamToVideo;
+  h.mediaElements.attachStreamToVideo = async (video, stream) => {
+    await attachStreamToVideo?.(video, stream);
+    video.videoWidth = 1080;
+    video.videoHeight = 1920;
+  };
+
+  const result = await sm.switchCameraDevice(camera.id, { deviceId: 'iphone-cam' });
+  assert.equal(result.ok, true);
+  assert.equal(result.entry?.state.intrinsicWidth, 1080);
+  assert.equal(result.entry?.state.intrinsicHeight, 1920);
+  assert.equal(result.entry?.state.activeFps, 30);
+  sm.disposeAll();
+});

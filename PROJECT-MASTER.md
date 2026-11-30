@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P03-A y B aprobados fisicamente. CP-P03-B1 instalado y validado tecnicamente en Mac ARM64 (140/140 y C3 ELECTRON PASS); pendiente aceptacion fisica de camaras. C no iniciado.
+> **Estado actual:** CP-P03-A y B aprobados físicamente. CP-P03-B1 con corrección de metadatos instalado y validado técnicamente en Mac ARM64 (141/141). Pendiente aceptación física con el iPhone. CP-P03-C sin iniciar.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -1045,7 +1045,7 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
    - Resultado esperado: **140/140** pruebas superadas, `0` errores TypeScript y compilación ARM64 sin cambios en firmas/iconos protegidos.
 2. **Comprobación de enumeración real de Chromium/Electron vs `system_profiler SPCameraDataType`**
    - Ruta: Con el iPhone desbloqueado/conectado por Continuity Camera (y visible en `system_profiler SPCameraDataType`), abrir la aplicación compilada en `/Applications/Optica Studio.app`, conceder permiso de cámara y consultar en DevTools `await navigator.mediaDevices.enumerateDevices()`.
-   - Resultado esperado: verificar si aparecen tanto `FaceTime HD Camera` como `iPhone Camera` en `videoinput` con `deviceId` distintos. *(Si Chromium no enumera `iPhone Camera` pese a mostrarse en `system_profiler`, queda confirmado que el motivo es la ausencia de `NSCameraUseContinuityCameraDeviceType` en `electron-builder.yml`, a resolver en parche de empaquetado antes de continuar con `C`.)*
+   - Resultado esperado: verificar si aparecen tanto `FaceTime HD Camera` como `iPhone Camera` en `videoinput` con `deviceId` distintos. *(Si Chromium no enumera el iPhone pese a mostrarse en `system_profiler`, revisar permisos y el comportamiento de AVFoundation/Electron. La clave `NSCameraUseContinuityCameraDeviceType` es una hipótesis que requiere una prueba comparativa.)*
 3. **Cambio de cámara desde barra inferior del visor en modo Studio**
    - Ruta: Barra superior **Estudio** → barra inferior de `CameraViewport` → pulsar botón **Actualizar cámaras conectadas** → abrir el desplegable de cámara activa → seleccionar cámara del iPhone y luego volver a `FaceTime HD Camera`.
    - Resultado esperado: aparece el listado real actualizado; la imagen cambia a la cámara elegida conservando escenas, capas, filtros, recorte IA, nivel de audio y el mismo `ProgramCanvas` sin abrir flujo Legacy ni dejar dos capturas activas de la cámara anterior.
@@ -1078,3 +1078,19 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - Aplicación instalada en /Applications/Optica Studio.app: SHA-256 app.asar 6ff3909ea2e96807295e9fe79fce33a6d94df070e09a7c3c037c6982a8455134; codesign --verify --deep --strict correcto.
 - Arranque verificado: proceso principal PID 27140 y cinco helpers, todos bajo /Applications/Optica Studio.app. Bundle B anterior trasladado de forma reversible a Papelera, sin borrado permanente. Compilaciones dist, dist-electron, release y carpeta temporal de Descargas trasladadas a Papelera; no se vació.
 - system_profiler confirma FaceTime HD e iPhone, todavía pendiente prueba física de enumeración y cambio en Electron. Mantener CP-P03-C sin iniciar hasta aceptación física de B1.
+
+### Corrección de metadatos y consolidación de B1 — 2026-11-30
+
+- Al cambiar de cámara, SourceManager prioriza las dimensiones del fotograma nuevo cuando están disponibles. Si el nuevo dispositivo no informa dimensiones o FPS, se descartan los valores de la cámara anterior. Se verificaron ambos casos en Node con adaptadores simulados.
+- Vite resuelve la raíz del proyecto desde import.meta.url, compatible con la carga ESM de la configuración. Pasaron 141/141 pruebas, lint, compilación web/Electron y empaquetado ARM64. Firma local ad hoc verificada, sin notarización. SHA-256 instalado: `c5521dc4cb26924cd21c3610135163c525f58c0dbe5b74904af7dfc8139668ce`. Se verificó el proceso principal y los auxiliares bajo /Applications/Optica Studio.app.
+- El checkout estable local de main dependía del mismo directorio Git que dev. Se convirtió OpticaStudio-DEV-SHARED en repositorio independiente en el mismo lugar, se conservó node_modules y se retiró a Papelera el checkout anterior limpio, un log redundante, el respaldo documental histórico y el bundle B1 sustituido. main sigue disponible en GitHub. Se retiraron las compilaciones generadas y se conservó un único respaldo verificado del perfil activo. El perfil activo y las grabaciones se preservaron.
+- AI Studio está vinculado al repositorio original. La interfaz muestra main aunque la rama remota predeterminada es dev. Antes de otro push desde AI Studio, verificar el destino real y revisar el diff de lockfile, iconos y lanzador. En este checkpoint el flujo es exclusivamente pull hacia AI Studio.
+- Prueba adicional a 17.4: con una capa de iPhone y una referencia claramente asimétrica, hacer una captura y grabar un clip breve con el teléfono en horizontal y repetir en vertical. Comparar dimensiones intrínsecas, encuadre del visor y archivo guardado. Luego girar el iPhone con el visor en vivo y repetir la comprobación. Mantener el tamaño de salida fijo al grabar. El parche corrige el cambio de fuente; el giro en caliente sigue pendiente de confirmación con hardware.
+
+### Orden de trabajo después de la aceptación física
+
+1. Cerrar B1 con la matriz de cámaras de 17.4. Si cambia el tamaño del fotograma al girar y la interfaz queda desactualizada, propagar el evento resize del elemento de video. Si el tamaño se mantiene, separar orientación de señal y recorte de capa antes de introducir una rotación manual. Verificar también dos fuentes apuntando al mismo dispositivo: al adquirir una pista compartida se crea un elemento de video sin pasar por el adaptador que llama a play().
+2. Continuar P03-C a E con perfiles a 1080p y dos fuentes. Medir tiempo por cuadro y cuadros perdidos antes de optimizar, conservar el recorte aprobado y la paridad del compositor. Validar 4K como objetivo independiente.
+3. P04: validar mezcla Web Audio por fuente y sincronización A/V en un clip con cámara, pantalla y micrófono.
+4. P05: reemplazar el acumulador en memoria de App.tsx para grabaciones largas en Electron por escritura incremental; medir memoria y verificar finalización, cancelación y recuperación ante interrupción.
+5. P06: incorporar herramientas de demos después de validar el flujo base de grabación.
