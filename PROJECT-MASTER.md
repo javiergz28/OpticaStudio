@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P03-A y B aprobados fisicamente. B1 validado tecnicamente en Mac ARM64 (140/140 y C3 ELECTRON PASS); paquete firmado listo, instalacion pendiente por bloqueo de herramienta remota. C no iniciado.
+> **Estado actual:** CP-P03-A y B aprobados fisicamente. CP-P03-B1 instalado y validado tecnicamente en Mac ARM64 (140/140 y C3 ELECTRON PASS); pendiente aceptacion fisica de camaras. C no iniciado.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -1070,3 +1070,11 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - system_profiler enumera FaceTime HD e iPhone. Todavía no se verificó enumeración dentro de Electron B1 ni cambio físico de cámara; ausencia de NSCameraUseContinuityCameraDeviceType es una hipótesis, no causa confirmada.
 - Sustitución bloqueada por comprobación de seguridad de herramienta remota; no se ejecutó. Paquete B1 disponible temporalmente en release/mac-arm64/Optica Studio.app dentro del DEV. Instalación única vigente B hash 4faf42b367a3b005491e120c87787df0398557f39bc1a449a9e7eeeb88a7e839 intacta; respaldo único anterior intacto. Sin procesos activos detectados. No se creó respaldo temporal porque no hubo sustitución. Limpiar compilaciones al terminar instalación válida.
 - Pendiente instalar y ejecutar checklist físico de sección 17.4; no avanzar a C.
+
+### Instalación CP-P03-B1 — 2026-11-30
+
+- Sustitución reversible desde Descargas ejecutada correctamente mediante Desktop Commander, cuenta Multitrend, Mac ARM64. Sin procesos anteriores activos antes del cambio.
+- Perfil temporal creado y comparado con ambos perfiles de origen mediante diff -qr; respaldo anterior conservado hasta aceptación física. No se modificó el perfil activo.
+- Aplicación instalada en /Applications/Optica Studio.app: SHA-256 app.asar 6ff3909ea2e96807295e9fe79fce33a6d94df070e09a7c3c037c6982a8455134; codesign --verify --deep --strict correcto.
+- Arranque verificado: proceso principal PID 27140 y cinco helpers, todos bajo /Applications/Optica Studio.app. Bundle B anterior trasladado de forma reversible a Papelera, sin borrado permanente. Compilaciones dist, dist-electron, release y carpeta temporal de Descargas trasladadas a Papelera; no se vació.
+- system_profiler confirma FaceTime HD e iPhone, todavía pendiente prueba física de enumeración y cambio en Electron. Mantener CP-P03-C sin iniciar hasta aceptación física de B1.
