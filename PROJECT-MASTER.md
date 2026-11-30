@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P03-A y B aprobados en sus pruebas físicas. Incidencia adicional de cambio de cámara iPhone: CP-P03-B1 correctivo pendiente; C no iniciado.
+> **Estado actual:** CP-P03-A y B aprobados fisicamente. B1 validado tecnicamente en Mac ARM64 (140/140 y C3 ELECTRON PASS); paquete firmado listo, instalacion pendiente por bloqueo de herramienta remota. C no iniciado.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -1062,3 +1062,11 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
    - Ruta: Panel izquierdo **Fuentes / Capas → + Añadir fuente al estudio → Cámara** → elegir `iPhone` → **Añadir a la escena**.
    - Resultado esperado: ambas cámaras conviven en la misma escena sin interferirse ni reiniciar la cámara principal, y `switchCameraSourceDevice` sobre la capa seleccionada solo reemplaza esa capa.
 
+
+### Validación local CP-P03-B1 — 2026-11-30
+
+- AI Studio completó B1; recibido mediante dev db5c81d. Restaurados package-lock.json y permiso ejecutable del lanzador desde e9150b4. Archivos protegidos Electron, modelos, CI, iconos y empaquetado sin cambios.
+- Mac ARM64: npm test 140/140, lint y desktop:build correctos; C3 ELECTRON PASS con regresiones R3, MediaPipe local, recuperación CPU y paridad de muestras de los cuatro blend modes. Firma ad hoc del paquete verificada, sin notarización. SHA-256 app.asar B1: 6ff3909ea2e96807295e9fe79fce33a6d94df070e09a7c3c037c6982a8455134.
+- system_profiler enumera FaceTime HD e iPhone. Todavía no se verificó enumeración dentro de Electron B1 ni cambio físico de cámara; ausencia de NSCameraUseContinuityCameraDeviceType es una hipótesis, no causa confirmada.
+- Sustitución bloqueada por comprobación de seguridad de herramienta remota; no se ejecutó. Paquete B1 disponible temporalmente en release/mac-arm64/Optica Studio.app dentro del DEV. Instalación única vigente B hash 4faf42b367a3b005491e120c87787df0398557f39bc1a449a9e7eeeb88a7e839 intacta; respaldo único anterior intacto. Sin procesos activos detectados. No se creó respaldo temporal porque no hubo sustitución. Limpiar compilaciones al terminar instalación válida.
+- Pendiente instalar y ejecutar checklist físico de sección 17.4; no avanzar a C.
