@@ -415,7 +415,8 @@ export function removeSourceIfUnused(
 
 export function removeSourceSafely(
   project: StudioProject,
-  sourceId: string
+  sourceId: string,
+  confirmedSceneIds: readonly string[] = []
 ): {
   project: StudioProject;
   removed: boolean;
@@ -423,10 +424,39 @@ export function removeSourceSafely(
   usageCount: number;
 } {
   const usageCount = getSourceUsageCount(project, sourceId);
-  const res = removeSourceIfUnused(project, sourceId);
+  if (usageCount === 0) {
+    return { ...removeSourceIfUnused(project, sourceId), usageCount };
+  }
+  if (!project.sources.some((source) => source.id === sourceId)) {
+    return { project, removed: false, reason: 'source-not-found', usageCount };
+  }
+
+  const affectedScenes = project.scenes.filter((scene) =>
+    scene.audioSourceIds.includes(sourceId) || scene.layers.some((layer) => layer.sourceId === sourceId)
+  );
+  const confirmed = new Set(confirmedSceneIds);
+  if (affectedScenes.some((scene) => !confirmed.has(scene.id))) {
+    return { project, removed: false, reason: 'source-in-use', usageCount };
+  }
+
+  const updatedAt = Date.now();
+  const affectedIds = new Set(affectedScenes.map((scene) => scene.id));
   return {
-    ...res,
+    removed: true,
     usageCount,
+    project: {
+      ...project,
+      sources: project.sources.filter((source) => source.id !== sourceId),
+      scenes: project.scenes.map((scene) => affectedIds.has(scene.id)
+        ? {
+            ...scene,
+            layers: normalizeLayerZIndexes(scene.layers.filter((layer) => layer.sourceId !== sourceId)),
+            audioSourceIds: scene.audioSourceIds.filter((id) => id !== sourceId),
+            updatedAt,
+          }
+        : scene),
+      updatedAt,
+    },
   };
 }
 

@@ -223,7 +223,6 @@ test('deviceCatalog [4]: resolveEffectiveStudioCameraState refleja hardware real
     },
     details: {
       ...liveRuntime.details,
-      effectiveSettings: null,
       activeTrackLabel: null,
       errorCode: 'overconstrained',
     },
@@ -235,6 +234,7 @@ test('deviceCatalog [4]: resolveEffectiveStudioCameraState refleja hardware real
     videoDevices: devices,
   });
   assert.equal(errState.status, 'error');
+  assert.equal(errState.sensorSize, null, 'Un fallo nunca presenta dimensiones antiguas como señal viva');
   assert.equal(errState.errorMessage, 'La cámara solicitada no está disponible.');
   assert.equal(errState.cameraLabel, 'iPhone Camera');
 });

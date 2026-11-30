@@ -457,3 +457,31 @@ test('10. CP-P02-C2: Renombrado, duplicación de capa sin duplicar fuente, resta
   );
   assert.equal(validateProjectReferences(unusedAttempt.project).valid, true);
 });
+
+test('eliminar una fuente de audio usada retira referencias de todas las escenas confirmadas', () => {
+  let project = instantiatePresetProject('camera-primary');
+  const second = createScene(project, { name: 'Segundo plano' });
+  project = second.project;
+  const audio = addSource(project, {
+    kind: 'microphone', name: 'Mic auxiliar', deviceId: 'default',
+    echoCancellation: true, noiseSuppression: true,
+  });
+  project = {
+    ...audio.project,
+    scenes: audio.project.scenes.map((scene) => ({
+      ...scene,
+      audioSourceIds: [...scene.audioSourceIds, audio.source.id],
+    })),
+  };
+  const sceneIds = project.scenes.map((scene) => scene.id);
+  const unconfirmed = removeSourceSafely(project, audio.source.id, sceneIds.slice(0, 1));
+  assert.equal(unconfirmed.project, project);
+  assert.equal(unconfirmed.reason, 'source-in-use');
+
+  const removed = removeSourceSafely(project, audio.source.id, sceneIds);
+  assert.equal(removed.removed, true);
+  assert.equal(removed.usageCount, sceneIds.length);
+  assert.deepEqual(removed.project.scenes.map((scene) => scene.audioSourceIds),
+    project.scenes.map((scene) => scene.audioSourceIds.filter((id) => id !== audio.source.id)));
+  assert.equal(validateProjectReferences(removed.project).valid, true);
+});

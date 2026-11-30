@@ -486,6 +486,7 @@ export class StudioCoordinator {
   private targetFps: CompositorTargetFps;
 
   private recordingLocked = false;
+  private pendingSourceAdds = 0;
   private surfaceReplacementsCount = 0;
   private lastError: string | null = null;
   private mounted = false;
@@ -560,7 +561,10 @@ export class StudioCoordinator {
           sourceId: ev.sourceId,
         });
       }
-      if (ev.type === 'disconnected' || ev.type === 'state-changed' || ev.type === 'reconnected') {
+      if (
+        ev.type === 'disconnected' || ev.type === 'state-changed' ||
+        ev.type === 'reconnected' || ev.type === 'dimensions-changed'
+      ) {
         this.syncCompositorRuntime();
         this.onStateChange?.();
       }
@@ -1124,7 +1128,20 @@ export class StudioCoordinator {
   }
 
   async reconnectSource(sourceId: string, force = false): Promise<SourceRuntimeEntry | null> {
-    const entry = await this.sourceManager.reconnectSource(sourceId, { force });
+    const current = this.sourceManager.getEntry(sourceId);
+    if (this.disposed) return current;
+
+    const hardwareSource = this.project.sources.find((source) =>
+      source.id === sourceId && (source.kind === 'camera' || source.kind === 'microphone')
+    );
+    const needsConsumer = this.engineMode === 'studio' && hardwareSource && !current?.details.referenceCount;
+    if (needsConsumer && this.recordingLocked) return current;
+    const entry = needsConsumer
+      ? await this.sourceManager.acquireSource(hardwareSource, {
+          id: COORDINATOR_CONSUMER_ID,
+          kind: 'program-compositor',
+        }, { retryOnError: true })
+      : await this.sourceManager.reconnectSource(sourceId, { force });
     this.compositor?.invalidateSourceFrameCache(sourceId);
     this.emitProcessingInvalidate({ type: 'source-stream-changed', sourceId });
     this.syncCompositorRuntime();
@@ -2155,6 +2172,18 @@ export class StudioCoordinator {
     sceneId: string,
     request: AddRealSourceRequest
   ): Promise<AddRealSourceResult> {
+    this.pendingSourceAdds += 1;
+    try {
+      return await this.acquireNewProjectSource(sceneId, request);
+    } finally {
+      this.pendingSourceAdds -= 1;
+    }
+  }
+
+  private async acquireNewProjectSource(
+    sceneId: string,
+    request: AddRealSourceRequest
+  ): Promise<AddRealSourceResult> {
     if (this.disposed) {
       return { ok: false, reason: 'Coordinador liberado.' };
     }
@@ -2622,50 +2651,67 @@ export class StudioCoordinator {
     };
   }
 
-  async removeProjectSourceSafely(sourceId: string): Promise<RemoveSourceResult> {
-    if (this.recordingLocked) {
-      return {
-        ok: false,
-        removed: false,
-        usageCount: 0,
-        reason: 'Bloqueado durante grabación activa.',
-      };
+  async removeProjectSourceSafely(
+    sourceId: string,
+    confirmedSceneIds: readonly string[] = []
+  ): Promise<RemoveSourceResult> {
+    if (this.disposed || this.recordingLocked || this.pendingSourceAdds > 0) {
+      const reason = this.disposed
+        ? 'Coordinador liberado.'
+        : this.recordingLocked
+          ? 'Bloqueado durante grabación activa.'
+          : 'Terminá de añadir la fuente antes de eliminar otra.';
+      return { ok: false, removed: false, usageCount: 0, reason };
     }
-    const target = this.project.sources.find((s) => s.id === sourceId);
-    const res = removeSourceSafely(this.project, sourceId);
+
+    const target = this.project.sources.find((source) => source.id === sourceId);
+    const res = removeSourceSafely(this.project, sourceId, confirmedSceneIds);
     if (!res.removed) {
       return {
         ok: false,
         removed: false,
         usageCount: res.usageCount,
-        reason:
-          res.reason === 'source-in-use'
-            ? `La fuente sigue en uso en ${res.usageCount} capa(s) o escena(s). Quita primero las capas que la usan.`
-            : 'Fuente no encontrada en el proyecto.',
+        reason: res.reason === 'source-in-use'
+          ? 'La fuente está en uso. Volvé a abrir la confirmación para revisar las escenas afectadas.'
+          : 'Fuente no encontrada en el proyecto.',
       };
     }
 
+    const removedLayers = this.project.scenes.flatMap((scene) =>
+      scene.layers.filter((layer) => layer.sourceId === sourceId)
+    );
     this.project = res.project;
+    this.saver.schedule(this.project);
     this.sourceManager.releaseSource(sourceId, COORDINATOR_CONSUMER_ID);
     this.sourceManager.syncProjectDefinitions(this.project);
-    this.compositor?.setProcessedLayerSurface(sourceId, null);
+    for (const layer of removedLayers) {
+      this.compositor?.setProcessedLayerSurface(layer.id, null);
+      this.emitProcessingInvalidate({ type: 'layer-removed', layerId: layer.id, sourceId });
+    }
     this.emitProcessingInvalidate({ type: 'source-removed', sourceId });
+    this.syncCompositorSceneAndRuntime();
+    this.reconcileSourceConsumersAfterTransition();
+    this.compositor?.renderFrameNow();
+    this.onStateChange?.();
+
+    const saved = await this.saver.flush();
+    if (!saved?.saved) {
+      return {
+        ok: false,
+        removed: true,
+        usageCount: res.usageCount,
+        reason: 'Fuente quitada de la sesión. No se pudo guardar el cambio en el proyecto.',
+      };
+    }
     if (
-      target &&
-      (target.kind === 'image' || target.kind === 'video-file' || target.kind === 'audio-file') &&
-      isStudioAssetRef(target.assetRef)
+      target && 'assetRef' in target && isStudioAssetRef(target.assetRef) &&
+      ![...res.project.sources, ...this.project.sources].some(
+        (source) => 'assetRef' in source && source.assetRef === target.assetRef
+      )
     ) {
       await deleteStudioAssetBlob(target.assetRef);
     }
-
-    this.saver.schedule(this.project);
-    this.syncCompositorRuntime();
-    this.onStateChange?.();
-    return {
-      ok: true,
-      removed: true,
-      usageCount: 0,
-    };
+    return { ok: true, removed: true, usageCount: res.usageCount };
   }
 
   async resetProjectToStarter(): Promise<void> {

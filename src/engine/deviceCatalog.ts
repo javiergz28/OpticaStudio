@@ -205,16 +205,13 @@ export function resolveEffectiveStudioCameraState(params: {
     : matchedBySourceId?.label || targetSource.deviceLabelHint?.trim() || targetSource.name;
 
   const videoEl = runtimeEntry?.resources.videoElement;
-  const w =
-    (videoEl && videoEl.videoWidth > 0 ? videoEl.videoWidth : 0) ||
-    runtimeEntry?.details.effectiveSettings?.width ||
-    runtimeEntry?.state.intrinsicWidth ||
-    0;
-  const h =
-    (videoEl && videoEl.videoHeight > 0 ? videoEl.videoHeight : 0) ||
-    runtimeEntry?.details.effectiveSettings?.height ||
-    runtimeEntry?.state.intrinsicHeight ||
-    0;
+  const hasFrameSize = videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0;
+  const w = hasFrameSize
+    ? videoEl.videoWidth
+    : runtimeEntry?.state.intrinsicWidth || runtimeEntry?.details.effectiveSettings?.width || 0;
+  const h = hasFrameSize
+    ? videoEl.videoHeight
+    : runtimeEntry?.state.intrinsicHeight || runtimeEntry?.details.effectiveSettings?.height || 0;
 
   return {
     targetSource,
@@ -228,6 +225,6 @@ export function resolveEffectiveStudioCameraState(params: {
             ? `Cámara desconectada (${cameraLabel}).`
             : 'No se pudo iniciar la cámara seleccionada.')
         : null,
-    sensorSize: w > 0 && h > 0 ? { w, h } : null,
+    sensorSize: isLive && w > 0 && h > 0 ? { w, h } : null,
   };
 }

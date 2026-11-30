@@ -62,7 +62,6 @@ import {
   GlassContextMenu,
   GlassDialog,
   GlassIconButton,
-  GlassPopover,
   GlassSegmentedControl,
   GlassSidebar,
   GlassStatusIndicator,
@@ -257,6 +256,13 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
     layer: SceneLayer;
   } | null>(null);
 
+  const [confirmRemoveSource, setConfirmRemoveSource] = useState<{
+    id: string;
+    name: string;
+    scenes: { id: string; name: string }[];
+  } | null>(null);
+  const [removingSource, setRemovingSource] = useState(false);
+
   // Feedback honesto y reversible dentro del panel
   const [panelNotice, setPanelNotice] = useState<{
     message: string;
@@ -272,7 +278,6 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
 
   // Popover Añadir fuente real
   const [addSourceOpen, setAddSourceOpen] = useState(false);
-  const addSourceBtnRef = useRef<HTMLButtonElement | null>(null);
   const [pickerKind, setPickerKind] = useState<PickerSourceKind>('camera');
   const [devices, setDevices] = useState<MediaDeviceDescriptor[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
@@ -319,9 +324,14 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
     setEditingLayerId(null);
   }, [activeScene?.id]);
 
+  const enumerateSourceDevices = studioEnginePanel?.onEnumerateDevices;
+  const subscribeSourceDevices = studioEnginePanel?.onSubscribeDevicesChanged;
+  const showSourcePicker = addSourceOpen && isStudioMode && preferences.expanded &&
+    (preferences.activeSection === 'sources' || preferences.activeSection === 'layers');
+
   const refreshPopoverDevices = React.useCallback(async () => {
-    const enumerateFn = studioEnginePanel?.onEnumerateDevices
-      ? studioEnginePanel.onEnumerateDevices
+    const enumerateFn = enumerateSourceDevices
+      ? enumerateSourceDevices
       : typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices
         ? async () =>
             (await navigator.mediaDevices.enumerateDevices()).map((d) => ({
@@ -352,39 +362,46 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
           ? prev
           : nextList[0]?.deviceId ?? ''
       );
+    } catch {
+      if (devicesSeqRef.current.isLatest(seq)) {
+        setDevices([]);
+        setSelectedDeviceId('');
+        setDevicesPermPending(false);
+        setPanelNotice({ message: 'No se pudo consultar la lista de dispositivos.', tone: 'error' });
+      }
     } finally {
       if (devicesSeqRef.current.isLatest(seq)) {
         setDevicesLoading(false);
       }
     }
-  }, [pickerKind, studioEnginePanel]);
+  }, [pickerKind, enumerateSourceDevices]);
 
-  // Enumerar dispositivos reales y escuchar devicechange cuando se abre Añadir fuente en cámara/micrófono
   useEffect(() => {
-    if (!addSourceOpen) {
-      devicesSeqRef.current.invalidate();
-      return;
-    }
-    if (pickerKind !== 'camera' && pickerKind !== 'microphone') return;
+    if (!showSourcePicker) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        setAddSourceOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [showSourcePicker]);
+
+  useEffect(() => {
+    if (!showSourcePicker || (pickerKind !== 'camera' && pickerKind !== 'microphone')) return;
 
     void refreshPopoverDevices();
-
-    const unsubCoord = studioEnginePanel?.onSubscribeDevicesChanged?.(() => {
-      void refreshPopoverDevices();
-    });
-    const mediaDevices =
-      typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
-    const onNativeDeviceChange = () => {
-      void refreshPopoverDevices();
-    };
-    mediaDevices?.addEventListener?.('devicechange', onNativeDeviceChange);
+    const refresh = () => void refreshPopoverDevices();
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const unsubscribe = subscribeSourceDevices?.(refresh);
+    if (!subscribeSourceDevices) mediaDevices?.addEventListener?.('devicechange', refresh);
 
     return () => {
       devicesSeqRef.current.invalidate();
-      unsubCoord?.();
-      mediaDevices?.removeEventListener?.('devicechange', onNativeDeviceChange);
+      unsubscribe?.();
+      if (!subscribeSourceDevices) mediaDevices?.removeEventListener?.('devicechange', refresh);
     };
-  }, [addSourceOpen, pickerKind, refreshPopoverDevices, studioEnginePanel]);
+  }, [showSourcePicker, pickerKind, refreshPopoverDevices, subscribeSourceDevices]);
 
   const layersDescending = useMemo(() => {
     if (!activeScene) return [];
@@ -418,6 +435,9 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
     for (const scene of studioEnginePanel?.scenes ?? []) {
       for (const layer of scene.layers) {
         counts.set(layer.sourceId, (counts.get(layer.sourceId) ?? 0) + 1);
+      }
+      for (const sourceId of new Set(scene.audioSourceIds)) {
+        counts.set(sourceId, (counts.get(sourceId) ?? 0) + 1);
       }
     }
     return counts;
@@ -581,6 +601,27 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
     setConfirmRemoveLayer(null);
   };
 
+  const handleConfirmRemoveSource = async () => {
+    if (!confirmRemoveSource || !studioEnginePanel?.onRemoveSourceSafely || removingSource) return;
+    const { id, name, scenes } = confirmRemoveSource;
+    const selectedLayer = activeScene?.layers.find((layer) => layer.id === studioEnginePanel.selectedLayerId);
+    setRemovingSource(true);
+    try {
+      const result = await studioEnginePanel.onRemoveSourceSafely(id, scenes.map((scene) => scene.id));
+      if (result.removed && selectedLayer?.sourceId === id) {
+        studioEnginePanel.onSelectLayer(null);
+      }
+      setPanelNotice(result.ok
+        ? { message: `Fuente «${name}» eliminada del proyecto.`, tone: 'info' }
+        : { message: result.reason ?? 'No se pudo eliminar la fuente.', tone: 'error' });
+    } catch {
+      setPanelNotice({ message: 'No se pudo completar la eliminación de la fuente.', tone: 'error' });
+    } finally {
+      setRemovingSource(false);
+      setConfirmRemoveSource(null);
+    }
+  };
+
   const contextLayer =
     activeScene?.layers.find((l) => l.id === layerContextMenu.layerId) ?? null;
   const contextSource = contextLayer ? sourceById.get(contextLayer.sourceId) : undefined;
@@ -721,13 +762,18 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
         ]
       : [];
 
-  const renderAddSourcePopoverBody = () => {
+  const renderAddSourcePicker = () => {
+    if (!showSourcePicker) return null;
     const filteredDevices = devices.filter(
       (d) => d.kind === (pickerKind === 'camera' ? 'videoinput' : 'audioinput')
     );
 
     return (
-      <div className="space-y-3">
+      <section
+        id="studio-add-source-picker"
+        aria-label="Añadir fuente a la escena"
+        className="glass-dense w-full min-w-0 rounded-[20px] p-3 space-y-3"
+      >
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold text-[var(--text-primary)]">
             Añadir fuente real a la escena
@@ -741,7 +787,7 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5">
+        <div className="grid grid-cols-2 gap-1.5">
           {SOURCE_KIND_OPTIONS.map((opt) => {
             const Icon = opt.icon;
             const active = pickerKind === opt.kind;
@@ -757,7 +803,7 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                 }`}
               >
                 <Icon className="w-3 h-3 shrink-0" />
-                <span className="truncate">{opt.label}</span>
+                <span className="min-w-0 break-words">{opt.label}</span>
               </button>
             );
           })}
@@ -766,8 +812,8 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
         <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2.5">
           {(pickerKind === 'camera' || pickerKind === 'microphone') && (
             <>
-              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-tertiary)]">
-                <span className="truncate">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-tertiary)]">
+                <span role="status">
                   {devicesLoading
                     ? 'Consultando dispositivos reales...'
                     : filteredDevices.length > 0
@@ -804,7 +850,7 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                   }
                   value={selectedDeviceId}
                   onChange={(e) => setSelectedDeviceId(e.target.value)}
-                  className="liquid-input w-full rounded-xl px-2.5 py-1.5 text-xs"
+                  className="liquid-input w-full min-w-0 rounded-xl px-2.5 py-1.5 text-xs"
                 >
                   {filteredDevices.map((dev, idx) => (
                     <option key={dev.deviceId || idx} value={dev.deviceId}>
@@ -919,7 +965,7 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                 value={textValue}
                 onChange={(e) => setTextValue(e.target.value)}
                 placeholder="Texto principal..."
-                className="liquid-input w-full rounded-xl px-2.5 py-1.5 text-xs"
+                className="liquid-input w-full min-w-0 rounded-xl px-2.5 py-1.5 text-xs"
               />
               <input
                 type="text"
@@ -927,7 +973,7 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                 value={textSubtitle}
                 onChange={(e) => setTextSubtitle(e.target.value)}
                 placeholder="Subtítulo opcional..."
-                className="liquid-input w-full rounded-xl px-2.5 py-1.5 text-xs"
+                className="liquid-input w-full min-w-0 rounded-xl px-2.5 py-1.5 text-xs"
               />
               <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
                 <input
@@ -1059,7 +1105,7 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
             </>
           )}
         </div>
-      </div>
+      </section>
     );
   };
 
@@ -1339,7 +1385,8 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                     Fuentes del proyecto ({studioEnginePanel.sources.length})
                   </span>
                   <GlassButton
-                    ref={addSourceBtnRef}
+                    aria-expanded={showSourcePicker}
+                    aria-controls={showSourcePicker ? 'studio-add-source-picker' : undefined}
                     size="xs"
                     variant="primary"
                     leadingIcon={<Plus className="w-3 h-3" />}
@@ -1347,17 +1394,8 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                   >
                     Añadir
                   </GlassButton>
-                  <GlassPopover
-                    open={addSourceOpen}
-                    onClose={() => setAddSourceOpen(false)}
-                    anchorRef={addSourceBtnRef}
-                    align="right"
-                    widthClass="w-72"
-                    ariaLabel="Añadir fuente al estudio"
-                  >
-                    {renderAddSourcePopoverBody()}
-                  </GlassPopover>
                 </div>
+                {renderAddSourcePicker()}
 
                 <div className="divide-y divide-[var(--border-hairline)]">
                   {studioEnginePanel.sources.map((src) => {
@@ -1450,7 +1488,7 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                               : ''}{' '}
                             ·{' '}
                             {usageCount > 0
-                              ? `En ${usageCount} ${usageCount === 1 ? 'capa' : 'capas'}`
+                              ? `${usageCount} ${usageCount === 1 ? 'uso' : 'usos'}`
                               : 'Sin uso'}
                           </span>
                           <div className="flex items-center gap-2 shrink-0">
@@ -1494,29 +1532,23 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                                   : 'Reconectar'}
                               </button>
                             )}
-                            {usageCount === 0 && studioEnginePanel.onRemoveSourceSafely && (
+                            {studioEnginePanel.onRemoveSourceSafely && (
                               <button
                                 type="button"
-                                title="Eliminar fuente no utilizada del proyecto"
+                                title={studioEnginePanel.isRecordingLocked
+                                  ? 'Disponible al terminar la grabación'
+                                  : 'Eliminar fuente del proyecto'}
                                 aria-label={`Eliminar fuente ${src.name}`}
-                                onClick={async () => {
-                                  const res =
-                                    await studioEnginePanel.onRemoveSourceSafely!(
-                                      src.id
-                                    );
-                                  if (!res.ok && res.reason) {
-                                    setPanelNotice({
-                                      message: res.reason,
-                                      tone: 'error',
-                                    });
-                                  } else if (res.ok) {
-                                    setPanelNotice({
-                                      message: `Fuente "${src.name}" eliminada del proyecto.`,
-                                      tone: 'info',
-                                    });
-                                  }
-                                }}
-                                className="text-rose-400 hover:text-rose-300 cursor-pointer inline-flex items-center gap-1"
+                                disabled={studioEnginePanel.isRecordingLocked}
+                                onClick={() => setConfirmRemoveSource({
+                                  id: src.id,
+                                  name: src.name,
+                                  scenes: studioEnginePanel.scenes.filter((scene) =>
+                                    scene.audioSourceIds.includes(src.id) ||
+                                    scene.layers.some((layer) => layer.sourceId === src.id)
+                                  ).map(({ id, name }) => ({ id, name })),
+                                })}
+                                className="text-rose-400 hover:text-rose-300 cursor-pointer inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
                               >
                                 <Trash2 className="w-3 h-3" />
                               </button>
@@ -1700,7 +1732,8 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                     </GlassTooltip>
 
                     <GlassButton
-                      ref={addSourceBtnRef}
+                      aria-expanded={showSourcePicker}
+                      aria-controls={showSourcePicker ? 'studio-add-source-picker' : undefined}
                       size="xs"
                       variant="primary"
                       leadingIcon={<Plus className="w-3 h-3" />}
@@ -1709,18 +1742,8 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                       Añadir
                     </GlassButton>
                   </div>
-
-                  <GlassPopover
-                    open={addSourceOpen}
-                    onClose={() => setAddSourceOpen(false)}
-                    anchorRef={addSourceBtnRef}
-                    align="right"
-                    widthClass="w-72"
-                    ariaLabel="Añadir fuente a la escena"
-                  >
-                    {renderAddSourcePopoverBody()}
-                  </GlassPopover>
                 </div>
+                {renderAddSourcePicker()}
 
                 {/* Composición multicapa rápida */}
                 {studioEnginePanel.onApplyAdaptableLayout &&
@@ -2145,6 +2168,37 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
               onClick={handleConfirmRemoveLayer}
             >
               Quitar de la escena
+            </GlassButton>
+          </div>
+        </div>
+      </GlassDialog>
+
+      <GlassDialog
+        open={Boolean(confirmRemoveSource)}
+        onClose={() => { if (!removingSource) setConfirmRemoveSource(null); }}
+        title="Eliminar fuente del proyecto"
+        subtitle={confirmRemoveSource?.name}
+        maxWidthClass="max-w-sm"
+      >
+        <div className="p-5 space-y-4 text-xs text-[var(--text-secondary)]">
+          {confirmRemoveSource?.scenes.length ? (
+            <>
+              <p>Se quitará esta fuente y todos sus usos en estas escenas.</p>
+              <ul className="list-disc pl-4 space-y-1 max-h-32 overflow-auto">
+                {confirmRemoveSource.scenes.map((scene) => <li key={scene.id}>{scene.name}</li>)}
+              </ul>
+            </>
+          ) : <p>La fuente está sin uso y se quitará del proyecto.</p>}
+          <p>La eliminación es definitiva dentro del proyecto.</p>
+          <div className="flex justify-end gap-2">
+            <GlassButton size="xs" variant="regular" disabled={removingSource}
+              onClick={() => setConfirmRemoveSource(null)}>
+              Cancelar
+            </GlassButton>
+            <GlassButton size="xs" variant="danger"
+              disabled={removingSource || studioEnginePanel?.isRecordingLocked}
+              onClick={() => void handleConfirmRemoveSource()}>
+              Eliminar fuente
             </GlassButton>
           </div>
         </div>

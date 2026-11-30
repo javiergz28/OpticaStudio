@@ -217,7 +217,7 @@ export interface StudioEnginePanelProps {
     sourceId: string,
     newName: string
   ) => { ok: boolean; reason?: string };
-  onRemoveSourceSafely?: (sourceId: string) => Promise<RemoveSourceResult>;
+  onRemoveSourceSafely?: (sourceId: string, confirmedSceneIds: readonly string[]) => Promise<RemoveSourceResult>;
   onEnumerateDevices?: () => Promise<MediaDeviceDescriptor[]>;
   onSubscribeDevicesChanged?: (
     listener: (devices: MediaDeviceDescriptor[]) => void
@@ -234,6 +234,7 @@ interface SidebarControlsProps {
   selectedVideoId: string;
   selectedAudioId: string;
   sensorSize: { w: number; h: number };
+  cameraSensorSize: { w: number; h: number } | null;
   cameraStatus: 'idle' | 'live' | 'error';
   cameraLabel?: string;
   cameraErrorMsg?: string | null;
@@ -635,23 +636,17 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
                     )}
                   </div>
                 )}
-                <div className="flex items-center justify-between px-1 text-[11px] font-mono tabular-nums text-[var(--text-tertiary)]">
-                  <span>
-                    Sensor {props.sensorSize.w}×{props.sensorSize.h}
-                  </span>
-                  <span
-                    className={
-                      props.cameraStatus === 'live' &&
-                      props.sensorSize.w < props.sensorSize.h &&
-                      props.rotation % 180 === 0
-                        ? 'text-[var(--accent-amber)]'
-                        : 'text-[var(--accent-green)]'
-                    }
-                  >
-                    {props.sensorSize.w < props.sensorSize.h ? 'Vertical' : 'Horizontal'}
-                    {props.rotation !== 0 ? ` · ${props.rotation}°` : ''}
-                  </span>
-                </div>
+                {props.cameraSensorSize && (
+                  <div className="flex items-center justify-between px-1 text-[11px] font-mono tabular-nums text-[var(--text-tertiary)]">
+                    <span>
+                      Sensor {props.cameraSensorSize.w}×{props.cameraSensorSize.h}
+                    </span>
+                    <span className="text-[var(--accent-green)]">
+                      {props.cameraSensorSize.w < props.cameraSensorSize.h ? 'Vertical' : 'Horizontal'}
+                      {props.rotation !== 0 ? ` · ${props.rotation}°` : ''}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <GlassSegmentedControl<AspectRatioId>

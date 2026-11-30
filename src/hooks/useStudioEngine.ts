@@ -228,7 +228,7 @@ export interface UseStudioEngineResult {
     sourceId: string,
     newName: string
   ) => { ok: boolean; source?: StudioSource; reason?: string };
-  removeProjectSourceSafely: (sourceId: string) => Promise<RemoveSourceResult>;
+  removeProjectSourceSafely: (sourceId: string, confirmedSceneIds?: readonly string[]) => Promise<RemoveSourceResult>;
   beginCompositionGesture: (label: string) => void;
   commitCompositionGesture: (label?: string) => boolean;
   cancelCompositionGesture: () => void;
@@ -809,9 +809,9 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
   }, []);
 
   const removeProjectSourceSafely = useCallback(
-    async (sourceId: string): Promise<RemoveSourceResult> => {
+    async (sourceId: string, confirmedSceneIds?: readonly string[]): Promise<RemoveSourceResult> => {
       const coord = ensureCoordinator();
-      return coord.removeProjectSourceSafely(sourceId);
+      return coord.removeProjectSourceSafely(sourceId, confirmedSceneIds);
     },
     [ensureCoordinator]
   );

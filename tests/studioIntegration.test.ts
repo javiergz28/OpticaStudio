@@ -15,6 +15,7 @@ import { addLayerToScene, addSource, createScene } from '../src/engine/sceneEngi
 import { loadStudioAssetBlob } from '../src/utils/studioAssetStore';
 import {
   createInMemoryStudioStorageAdapter,
+  loadStudioProject,
   saveStudioProject,
   STUDIO_PROJECTS_DB_NAME,
   STUDIO_PROJECTS_STORE_NAME,
@@ -2309,13 +2310,55 @@ test('CP-P03-B1 [2]: Grabación bloquea switchCameraSourceDevice y añadir segun
     'iphone-cam'
   );
 
-  // Quitar capa y fuente de la segunda cámara no detiene la cámara principal ni el micrófono
-  const layerRemoved = coord.removeSceneLayer(activeScene.id, addSecond.layer.id);
-  assert.equal(layerRemoved.ok, true);
-  const removed = await coord.removeProjectSourceSafely(addSecond.source.id);
+  const otherScene = coord.getProject().scenes.find((scene) => scene.id !== activeScene.id)!;
+  const otherUse = await coord.addExistingSourceToScene(otherScene.id, addSecond.source.id);
+  assert.equal(otherUse.ok, true);
+  assert.equal((await coord.removeProjectSourceSafely(addSecond.source.id, [activeScene.id])).ok, false);
+
+  coord.setRecordingLocked(true);
+  const confirmedScenes = [activeScene.id, otherScene.id];
+  assert.equal((await coord.removeProjectSourceSafely(addSecond.source.id, confirmedScenes)).ok, false);
+  coord.setRecordingLocked(false);
+  const removed = await coord.removeProjectSourceSafely(addSecond.source.id, confirmedScenes);
   assert.equal(removed.ok, true);
+  assert.equal(removed.usageCount, 2);
+  assert.equal(coord.sourceManager.getEntry(addSecond.source.id), null);
+  const reloaded = await loadStudioProject(undefined, h.storageAdapter);
+  assert.equal(reloaded.project.sources.some((source) => source.id === addSecond.source!.id), false);
+  assert.equal(reloaded.project.scenes.some((scene) => scene.layers.some(
+    (layer) => layer.sourceId === addSecond.source!.id
+  )), false);
   assert.equal(coord.sourceManager.getEntry(primaryCam.id)?.state.status, 'live');
 
   coord.dispose();
 });
 
+
+test('explicit reconnect acquires a saved camera whose runtime entry has no consumer', async () => {
+  const h = createHarness();
+  const initial = createStarterStudioProject();
+  const camera = initial.sources.find((source) => source.kind === 'camera')!;
+  await saveStudioProject(initial, h.storageAdapter);
+  const coord = new StudioCoordinator({
+    initialMode: 'studio',
+    storageAdapter: h.storageAdapter,
+    sourceManagerOptions: { mediaDevices: h.mediaDevices, mediaElements: h.mediaElements },
+    surfaceFactory: h.surfaces.factory,
+    scheduler: h.scheduler,
+    now: h.now,
+  });
+  await coord.mount();
+
+  coord.sourceManager.releaseSource(camera.id, COORDINATOR_CONSUMER_ID);
+  const calls = h.getUserMediaCalls();
+  assert.equal(coord.sourceManager.getEntry(camera.id)?.details.referenceCount, 0);
+  coord.setRecordingLocked(true);
+  await coord.reconnectSource(camera.id, true);
+  assert.equal(h.getUserMediaCalls(), calls);
+  coord.setRecordingLocked(false);
+
+  const reconnected = await coord.reconnectSource(camera.id, true);
+  assert.equal(reconnected?.state.status, 'live');
+  assert.equal(h.getUserMediaCalls(), calls + 1);
+  coord.dispose();
+});

@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P03-A y B aprobados físicamente. CP-P03-B1 con corrección de metadatos instalado y validado técnicamente en Mac ARM64 (141/141). Pendiente aceptación física con el iPhone. CP-P03-C sin iniciar.
+> **Estado actual:** CP-P03-A y B aprobados físicamente. CP-P03-C1 implementa eliminación de fuentes, formulario adaptable y diagnóstico de cámaras. Pruebas técnicas 146/146 en ARM64. Pendiente repetir giro físico con iPhone conectado y medir rendimiento de dos fuentes.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -1094,3 +1094,25 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 3. P04: validar mezcla Web Audio por fuente y sincronización A/V en un clip con cámara, pantalla y micrófono.
 4. P05: reemplazar el acumulador en memoria de App.tsx para grabaciones largas en Electron por escritura incremental; medir memoria y verificar finalización, cancelación y recuperación ante interrupción.
 5. P06: incorporar herramientas de demos después de validar el flujo base de grabación.
+
+
+## 18. CP-P03-C1 — Gestión de fuentes y diagnóstico de cámaras
+
+- El panel **Estudio → Fuentes** permite eliminar fuentes con y sin uso. Antes de confirmar muestra las escenas afectadas. El motor elimina la fuente, las capas y el audio referenciados en una operación de proyecto, conserva el orden de las otras capas y libera los recursos de la fuente. La eliminación queda bloqueada mientras se graba o se está dando de alta una fuente. Los archivos gestionados se retiran solo tras guardar correctamente y si ninguna otra fuente los referencia.
+- El formulario **Añadir** queda dentro del panel con desplazamiento vertical desde **Fuentes** y **Capas**. El selector de dispositivos se actualiza al abrir, pulsar **Actualizar** o producirse un cambio de dispositivos. Los fotogramas del visor ya no reinician la consulta.
+- Las cámaras publican cambios de tamaño del fotograma por `loadedmetadata` y `resize`. El inspector oculta el último tamaño al perder señal. Un error de restricción sobre `deviceId` ahora identifica un dispositivo no disponible. Dos fuentes con la misma cámara reproducen la pista compartida en ambos elementos de video. **Reconectar** puede adquirir una cámara o un micrófono guardado que quedó sin consumidor activo.
+- Hardware observado en B1: Continuity Camera entregó 1920 × 1080 y AVFoundation informó 0°. Más tarde el iPhone dejó de estar en la lista de macOS. Los cambios de tamaño simulados se prueban en ambos sentidos de la cadena. Queda pendiente reproducir un giro completo con la conexión activa. Si el iPhone mantiene una señal horizontal, el encuadre 9:16 con **Todo sin recorte** conserva la imagen horizontal completa.
+- Regresión técnica: 146/146 pruebas Node, TypeScript, compilación web y Electron, paquete ARM64 con firma local ad hoc verificada y sin notarización.
+
+### Aceptación física
+
+1. En **Fuentes → Añadir**, abrir los tipos Cámara y Micrófono. El formulario y sus controles quedan dentro del panel, y la lista termina de cargar. Repetir desde **Capas → Añadir** con el panel estrecho.
+2. En **Fuentes**, abrir el botón **Eliminar fuente** de una fuente que se usa en más de una escena. El diálogo muestra esas escenas. **Cancelar** conserva la fuente. Repetir con una fuente de prueba, confirmar y volver a abrir el proyecto. La fuente desaparece de la lista y de las escenas afectadas. Durante una grabación el botón queda inactivo.
+3. Con FaceTime en espera, pulsar **Fuentes → Reconectar**. Debe volver el video y el inspector debe mostrar sus dimensiones reales. Enchufar el iPhone y seleccionarlo desde una capa de cámara, con el lienzo en 9:16 y zoom 1×. Mantenerlo horizontal y luego vertical durante la misma conexión, verificar las dimensiones de la señal de entrada y que la salida siga en 1080 × 1920. Repetir al desconectar y reconectar.
+4. Después de la aceptación del iPhone, medir tiempo por fotograma y cuadros perdidos con dos fuentes simultáneas a 1080p para continuar CP-P03-C a E.
+
+### Instalación y comprobación en la Mac
+
+- Instalación única verificada en /Applications/Optica Studio.app. SHA-256 app.asar: 310cf7c2d004ad2b0b25f9c3c00c970ee5b8eb16a1099d9bd87588c9b7da2490. Se comprobó el arranque con FaceTime en vivo y señal horizontal de 1920 × 1080, con la salida 9:16 existente.
+- Comprobado en la interfaz: el formulario aparece dentro del panel desde Fuentes y Capas, enumera cámaras y micrófonos, y permite cambiar el tipo. Con una fuente en uso, el diálogo indica la escena afectada. Se comprobó que Cancelar conserva la fuente. La eliminación confirmada y la restauración tras guardar se comprobaron con el adaptador de almacenamiento de pruebas y en la sesión de validación del usuario.
+- Paquete anterior trasladado a Papelera, temporales de compilación retirados y respaldo anterior del perfil rotado tras verificar la instalación.

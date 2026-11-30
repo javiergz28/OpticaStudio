@@ -3254,9 +3254,9 @@ export default function App() {
       studioEngine.addExistingSourceToScene(sceneId, sourceId, opts),
     onRenameProjectSource: (sourceId, newName) =>
       studioEngine.renameProjectSource(sourceId, newName),
-    onRemoveSourceSafely: (sourceId) =>
-      studioEngine.removeProjectSourceSafely(sourceId),
-    onEnumerateDevices: () => studioEngine.enumerateAvailableDevices(),
+    onRemoveSourceSafely: (sourceId, confirmedSceneIds) =>
+      studioEngine.removeProjectSourceSafely(sourceId, confirmedSceneIds),
+    onEnumerateDevices: studioEngine.enumerateAvailableDevices,
     onSubscribeDevicesChanged: studioEngine.subscribeDevicesChanged,
     onUndo: async () => {
       const res = await studioEngine.undoComposition();
@@ -3513,6 +3513,9 @@ export default function App() {
             selectedVideoId={effectiveSelectedVideoId}
             selectedAudioId={selectedAudioId}
             sensorSize={sensorSize}
+            cameraSensorSize={studioEngine.engineMode === 'studio'
+              ? studioCameraUi?.sensorSize ?? null
+              : cameraStatus === 'live' ? sensorSize : null}
             cameraStatus={effectiveCameraStatus}
             cameraLabel={effectiveCameraLabel}
             cameraErrorMsg={effectiveCameraErrorMsg}

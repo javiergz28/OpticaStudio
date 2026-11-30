@@ -248,6 +248,12 @@ class MockVideoElement implements MediaVideoElementLike {
     this.listeners.get(type)?.delete(listener);
   }
 
+  simulateFrameSize(width: number, height: number): void {
+    this.videoWidth = width;
+    this.videoHeight = height;
+    this.listeners.get('resize')?.forEach((listener) => listener());
+  }
+
   getListenerCount(): number {
     let total = 0;
     for (const set of this.listeners.values()) total += set.size;
@@ -1412,5 +1418,60 @@ test('camera swap uses portrait frame dimensions when track settings report land
   assert.equal(result.entry?.state.intrinsicWidth, 1080);
   assert.equal(result.entry?.state.intrinsicHeight, 1920);
   assert.equal(result.entry?.state.activeFps, 30);
+  sm.disposeAll();
+});
+
+test('camera publishes live frame dimensions once and removes listeners on release', async () => {
+  const h = createTestHarness();
+  const sm = h.createManager();
+  const camera = makeCameraSource();
+  await sm.acquireSource(camera, 'scene_main');
+  const [video] = h.createdVideos;
+  const changes: number[][] = [];
+  sm.subscribe((event) => {
+    if (event.type === 'dimensions-changed' && event.entry) {
+      changes.push([event.entry.state.intrinsicWidth, event.entry.state.intrinsicHeight]);
+    }
+  });
+
+  video.simulateFrameSize(1080, 1920);
+  video.simulateFrameSize(1080, 1920);
+  video.simulateFrameSize(0, 0);
+  assert.deepEqual(changes, [[1080, 1920]]);
+  assert.equal(sm.getEntry(camera.id)?.state.intrinsicHeight, 1920);
+
+  sm.releaseSource(camera.id, 'scene_main');
+  assert.equal(video.getListenerCount(), 0);
+  video.simulateFrameSize(1920, 1080);
+  assert.equal(changes.length, 1);
+  sm.disposeAll();
+});
+
+test('a shared camera plays both video elements without opening a second track', async () => {
+  const h = createTestHarness();
+  const sm = h.createManager();
+  const first = makeCameraSource('first', { deviceId: 'cam-1' });
+  const second = makeCameraSource('second', { deviceId: 'cam-1' });
+  await sm.acquireSource(first, 'scene_main');
+  await sm.acquireSource(second, 'scene_main');
+  assert.equal(h.userMediaCalls.length, 1);
+  assert.deepEqual(h.createdVideos.map((video) => video.playCalls), [1, 1]);
+  sm.releaseSource(first.id, 'scene_main');
+  assert.equal(h.createdTracks[0].stopCount, 0);
+  assert.equal(sm.getEntry(second.id)?.state.status, 'live');
+  sm.disposeAll();
+});
+
+test('a deviceId constraint reports the missing camera instead of unavailable FPS', async () => {
+  const h = createTestHarness();
+  const sm = h.createManager();
+  h.setUserMediaImpl(async () => {
+    throw Object.assign(new Error(''), { name: 'OverconstrainedError', constraint: 'deviceId' });
+  });
+  const disconnected = await sm.acquireSource(
+    makeCameraSource('missing', { deviceId: 'old-iphone-id' }), 'scene_main'
+  );
+  assert.equal(disconnected.details.errorCode, 'device-not-found');
+  assert.match(disconnected.state.errorMessage ?? '', /dispositivo seleccionado/);
   sm.disposeAll();
 });

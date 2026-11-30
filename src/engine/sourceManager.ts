@@ -261,7 +261,8 @@ export interface SourceManagerEvent {
     | 'disconnected'
     | 'released'
     | 'disposed'
-    | 'devices-changed';
+    | 'devices-changed'
+    | 'dimensions-changed';
   sourceId: string;
   status: SourceExecutionStatus;
   entry?: SourceRuntimeEntry;
@@ -445,6 +446,12 @@ function classifyMediaError(err: unknown): { code: SourceErrorCode; message: str
     };
   }
   if (name === 'OverconstrainedError') {
+    if ((err as { constraint?: string }).constraint === 'deviceId') {
+      return {
+        code: 'device-not-found',
+        message: 'El dispositivo seleccionado ya no está disponible. Actualizá la lista y reconectalo.',
+      };
+    }
     return {
       code: 'overconstrained',
       message: rawMessage || 'La cámara no admite la resolución o FPS solicitados.',
@@ -853,8 +860,12 @@ export class SourceManager {
       entry.details.effectiveSettings = settings;
       entry.details.capabilities = capabilities;
       entry.details.activeTrackLabel = primaryVideo.label?.trim() || null;
-      if (settings?.width && settings.width > 0) entry.state.intrinsicWidth = settings.width;
-      if (settings?.height && settings.height > 0) entry.state.intrinsicHeight = settings.height;
+      if (source.kind === 'camera') {
+        this.observeCameraFrameSize(entry);
+      } else {
+        if (settings?.width && settings.width > 0) entry.state.intrinsicWidth = settings.width;
+        if (settings?.height && settings.height > 0) entry.state.intrinsicHeight = settings.height;
+      }
       if (settings?.frameRate && settings.frameRate > 0) entry.state.activeFps = settings.frameRate;
       const reason: SourceDisconnectionReason =
         source.kind === 'camera' ? 'device-disconnected' : 'window-or-share-closed';
@@ -1235,9 +1246,8 @@ export class SourceManager {
           ? { ...existingSameDevice.details.capabilities }
           : null;
         entry.details.activeTrackLabel = existingSameDevice.details.activeTrackLabel;
-        entry.state.intrinsicWidth = existingSameDevice.state.intrinsicWidth;
-        entry.state.intrinsicHeight = existingSameDevice.state.intrinsicHeight;
         entry.state.activeFps = existingSameDevice.state.activeFps;
+        this.observeCameraFrameSize(entry);
         this.registerTrackOwnership(entry, existingTrack, 'device-disconnected');
         this.transitionState(entry, 'live', {
           errorCode: null,
@@ -1354,12 +1364,8 @@ export class SourceManager {
       entry.details.effectiveSettings = settings;
       entry.details.capabilities = capabilities;
       entry.details.activeTrackLabel = resolvedTrackLabel;
-      const videoWidth = candidateVideoEl?.videoWidth ?? 0;
-      const videoHeight = candidateVideoEl?.videoHeight ?? 0;
-      const hasFrameSize = videoWidth > 0 && videoHeight > 0;
-      entry.state.intrinsicWidth = hasFrameSize ? videoWidth : Math.max(0, settings?.width ?? 0);
-      entry.state.intrinsicHeight = hasFrameSize ? videoHeight : Math.max(0, settings?.height ?? 0);
       entry.state.activeFps = Math.max(0, settings?.frameRate ?? 0);
+      this.observeCameraFrameSize(entry);
 
       this.registerTrackOwnership(entry, videoTrack, 'device-disconnected');
       this.transitionState(entry, 'live', {
@@ -1650,19 +1656,7 @@ export class SourceManager {
       }
 
       if (existingTrack && existingSameDevice.resources.mediaStream) {
-        if (incompatible && this.cameraDeviceConflictPolicy === 'prefer-highest') {
-          const currentPixels =
-            (existingSettings?.width || 0) * (existingSettings?.height || 0);
-          const requestedPixels = src.preferredWidth * src.preferredHeight;
-          if (requestedPixels <= currentPixels) {
-            this.attachSharedVideoStreamFromEntry(entry, existingSameDevice, existingTrack);
-            return;
-          }
-          // Si solicita mayor resolución y la cámara soporta constraints o re-adquisición,
-          // compartimos la conexión física si ya está live para no abrir duplicados
-        }
-
-        this.attachSharedVideoStreamFromEntry(entry, existingSameDevice, existingTrack);
+        await this.attachSharedVideoStreamFromEntry(entry, existingSameDevice, existingTrack, opToken, epoch);
         return;
       }
     }
@@ -1715,7 +1709,13 @@ export class SourceManager {
 
     const videoEl = this.createStreamVideoElementSafe(stream);
     if (videoEl && this.mediaElements.attachStreamToVideo) {
-      await this.mediaElements.attachStreamToVideo(videoEl, stream);
+      try {
+        await this.mediaElements.attachStreamToVideo(videoEl, stream);
+      } catch (error) {
+        this.cleanupVideoElement(videoEl);
+        this.stopStreamTracksUnconditionally(stream);
+        throw error;
+      }
       if (!this.isOperationStillValid(entry, opToken, epoch)) {
         this.cleanupVideoElement(videoEl);
         this.stopStreamTracksUnconditionally(stream);
@@ -1731,11 +1731,8 @@ export class SourceManager {
     entry.details.capabilities = capabilities;
     entry.details.activeTrackLabel = videoTrack.label?.trim() || null;
 
-    // Nunca declarar resolución/FPS solicitados si getSettings() devuelve otros reales
-    if (settings?.width && settings.width > 0) entry.state.intrinsicWidth = settings.width;
-    if (settings?.height && settings.height > 0) entry.state.intrinsicHeight = settings.height;
-    if (settings?.frameRate && settings.frameRate > 0) entry.state.activeFps = settings.frameRate;
-
+    entry.state.activeFps = Math.max(0, settings?.frameRate ?? 0);
+    this.observeCameraFrameSize(entry);
     this.registerTrackOwnership(entry, videoTrack, 'device-disconnected');
   }
 
@@ -2133,25 +2130,68 @@ export class SourceManager {
   // UTILIDADES DE PISTAS COMPARTIDAS, EVENTOS Y LIMPIEZA
   // --------------------------------------------------------------------------
 
-  private attachSharedVideoStreamFromEntry(
+  private async attachSharedVideoStreamFromEntry(
     targetEntry: InternalEntry,
     donorEntry: InternalEntry,
-    sharedTrack: MediaStreamTrackLike
-  ): void {
+    sharedTrack: MediaStreamTrackLike,
+    opToken: number,
+    epoch: number
+  ): Promise<void> {
     const stream = donorEntry.resources.mediaStream!;
+    const video = this.createStreamVideoElementSafe(stream);
+    if (video && this.mediaElements.attachStreamToVideo) {
+      try {
+        await this.mediaElements.attachStreamToVideo(video, stream);
+      } catch (error) {
+        this.cleanupVideoElement(video);
+        throw error;
+      }
+    }
+    if (!this.isOperationStillValid(targetEntry, opToken, epoch)) {
+      if (video) this.cleanupVideoElement(video);
+      return;
+    }
+    if (sharedTrack.readyState === 'ended') {
+      if (video) this.cleanupVideoElement(video);
+      throw new SourceManagerError('device-not-found', 'La cámara compartida se desconectó.');
+    }
     targetEntry.resources.mediaStream = stream;
-    targetEntry.resources.videoElement = this.createStreamVideoElementSafe(stream);
+    targetEntry.resources.videoElement = video;
     targetEntry.details.sharedVideoFromSourceId = donorEntry.source.id;
     targetEntry.details.hasVideoTrack = true;
     targetEntry.details.hasAudioTrack = false;
     targetEntry.details.effectiveSettings = donorEntry.details.effectiveSettings;
     targetEntry.details.capabilities = donorEntry.details.capabilities;
     targetEntry.details.activeTrackLabel = donorEntry.details.activeTrackLabel;
-    targetEntry.state.intrinsicWidth = donorEntry.state.intrinsicWidth;
-    targetEntry.state.intrinsicHeight = donorEntry.state.intrinsicHeight;
     targetEntry.state.activeFps = donorEntry.state.activeFps;
-
+    this.observeCameraFrameSize(targetEntry);
     this.registerTrackOwnership(targetEntry, sharedTrack, 'device-disconnected');
+  }
+
+  private observeCameraFrameSize(entry: InternalEntry): void {
+    const video = entry.resources.videoElement;
+    const settings = entry.details.effectiveSettings;
+    const hasFrameSize = video && video.videoWidth > 0 && video.videoHeight > 0;
+    entry.state.intrinsicWidth = hasFrameSize ? video.videoWidth : Math.max(0, settings?.width ?? 0);
+    entry.state.intrinsicHeight = hasFrameSize ? video.videoHeight : Math.max(0, settings?.height ?? 0);
+    if (!video) return;
+
+    const updateFrameSize = () => {
+      const { videoWidth, videoHeight } = video;
+      if (entry.resources.videoElement !== video || videoWidth <= 0 || videoHeight <= 0) return;
+      if (videoWidth === entry.state.intrinsicWidth && videoHeight === entry.state.intrinsicHeight) return;
+      entry.state.intrinsicWidth = videoWidth;
+      entry.state.intrinsicHeight = videoHeight;
+      entry.state.lastUpdatedAt = this.now();
+      this.emit({
+        type: 'dimensions-changed',
+        sourceId: entry.source.id,
+        status: entry.state.status,
+        entry: this.toPublicEntry(entry),
+      });
+    };
+    attachEventListenerSafe(video, 'loadedmetadata', updateFrameSize, entry.cleanupCallbacks);
+    attachEventListenerSafe(video, 'resize', updateFrameSize, entry.cleanupCallbacks);
   }
 
   private findLiveEntryByCameraDeviceId(
