@@ -1249,3 +1249,135 @@ test('21. CP-P02-C3-R2: reconectar captura en vivo (force=true) preserva el stre
 
   sm.disposeAll();
 });
+
+test('22. CP-P03-B1: deviceId específico usa { exact } y rechaza dispositivo distinto sin fallback silencioso', async () => {
+  const h = createTestHarness();
+  h.setDevicesList([
+    { deviceId: 'facetime-hd', kind: 'videoinput', label: 'FaceTime HD Camera' },
+    { deviceId: 'iphone-cam', kind: 'videoinput', label: 'iPhone Camera' },
+  ]);
+
+  // Simular navegador que ignora preferencia y devuelve FaceTime HD cuando se pidió iPhone exacto
+  let wrongTrack!: MockMediaTrack;
+  h.setUserMediaImpl(async () => {
+    wrongTrack = new MockMediaTrack({
+      id: 'wrong_facetime_track',
+      kind: 'video',
+      label: 'FaceTime HD Camera',
+      settings: { deviceId: 'facetime-hd', width: 1280, height: 720, frameRate: 30 },
+    });
+    return new MockMediaStream('wrong_stream', [wrongTrack]);
+  });
+
+  const sm = h.createManager();
+  const iphoneSource = makeCameraSource('src_iphone', {
+    name: 'iPhone Camera',
+    deviceId: 'iphone-cam',
+  });
+  const mismatchEntry = await sm.acquireSource(iphoneSource, 'scene_1');
+
+  const requestedVideo = h.userMediaCalls[0]?.video as MediaTrackConstraints;
+  assert.deepEqual(requestedVideo.deviceId, { exact: 'iphone-cam' });
+  assert.equal(mismatchEntry.state.status, 'error');
+  assert.equal(mismatchEntry.details.errorCode, 'overconstrained');
+  assert.equal(wrongTrack.stopCount, 1, 'La pista equivocada debe detenerse inmediatamente');
+  assert.equal(sm.getActiveTrackCount(), 0);
+
+  sm.disposeAll();
+});
+
+test('23. CP-P03-B1: devicechange hotplug emite devices-changed con catálogo actualizado y limpia listeners', async () => {
+  const h = createTestHarness();
+  const sm = h.createManager();
+  const deviceEvents: Array<MediaDeviceDescriptor[] | undefined> = [];
+  const unsub = sm.subscribe((ev) => {
+    if (ev.type === 'devices-changed') {
+      deviceEvents.push(ev.devices);
+    }
+  });
+
+  h.setDevicesList([
+    { deviceId: 'facetime-hd', kind: 'videoinput', label: 'FaceTime HD Camera' },
+    { deviceId: 'iphone-cam', kind: 'videoinput', label: 'iPhone de Javier (Continuity)' },
+  ]);
+  h.triggerDeviceChange();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(deviceEvents.length, 1);
+  assert.equal(deviceEvents[0]?.some((d) => d.deviceId === 'iphone-cam'), true);
+
+  unsub();
+  sm.disposeAll();
+  assert.equal(h.deviceChangeListeners.size, 0);
+});
+
+test('24. CP-P03-B1: switchCameraDevice realiza swap transaccional con rollback intacto si falla o queda obsoleto', async () => {
+  const h = createTestHarness();
+  h.setDevicesList([
+    { deviceId: 'facetime-hd', kind: 'videoinput', label: 'FaceTime HD Camera' },
+    { deviceId: 'iphone-cam', kind: 'videoinput', label: 'iPhone Camera' },
+  ]);
+
+  const customTracks: MockMediaTrack[] = [];
+  h.setUserMediaImpl(async (constraints) => {
+    const videoC = constraints.video as MediaTrackConstraints;
+    const reqExact =
+      typeof videoC?.deviceId === 'object' && videoC.deviceId && 'exact' in videoC.deviceId
+        ? String(videoC.deviceId.exact)
+        : 'facetime-hd';
+    if (reqExact === 'broken-cam') {
+      const err = new Error('Camera in use or unavailable');
+      err.name = 'NotReadableError';
+      throw err;
+    }
+    const label = reqExact === 'iphone-cam' ? 'iPhone Camera' : 'FaceTime HD Camera';
+    const t = new MockMediaTrack({
+      id: `track-${reqExact}-${h.userMediaCalls.length}`,
+      kind: 'video',
+      label,
+      settings: { deviceId: reqExact, width: 1920, height: 1080, frameRate: 30 },
+    });
+    customTracks.push(t);
+    return new MockMediaStream(`stream-${reqExact}-${h.userMediaCalls.length}`, [t]);
+  });
+
+  const sm = h.createManager();
+  const cam = makeCameraSource('src_cam_primary', { deviceId: 'facetime-hd', name: 'Cámara Mac' });
+  const initial = await sm.acquireSource(cam, 'scene_main');
+  assert.equal(initial.state.status, 'live');
+  assert.equal(initial.details.effectiveSettings?.deviceId, 'facetime-hd');
+  assert.equal(initial.details.activeTrackLabel, 'FaceTime HD Camera');
+  const faceTimeTrack = customTracks[0];
+
+  // 1. Intento fallido hacia broken-cam debe conservar FaceTime HD viva e intacta
+  const failedSwap = await sm.switchCameraDevice(cam.id, {
+    deviceId: 'broken-cam',
+    deviceLabelHint: 'Cámara rota',
+  });
+  assert.equal(failedSwap.ok, false);
+  assert.equal(faceTimeTrack.stopCount, 0);
+  assert.equal(faceTimeTrack.readyState, 'live');
+  assert.equal(sm.getEntry(cam.id)?.state.status, 'live');
+  assert.equal(sm.getEntry(cam.id)?.details.effectiveSettings?.deviceId, 'facetime-hd');
+  assert.equal(sm.getEntry(cam.id)?.details.activeTrackLabel, 'FaceTime HD Camera');
+
+  // 2. Cambio válido a iPhone Camera sustituye pista limpiamente y detiene FaceTime HD solo tras confirmar
+  const events: string[] = [];
+  sm.subscribe((ev) => events.push(ev.type));
+
+  const successSwap = await sm.switchCameraDevice(cam.id, {
+    deviceId: 'iphone-cam',
+    deviceLabelHint: 'iPhone Camera',
+  });
+  assert.equal(successSwap.ok, true);
+  assert.equal(successSwap.activeDeviceId, 'iphone-cam');
+  assert.ok(successSwap.entry);
+  assert.equal(successSwap.entry.state.status, 'live');
+  assert.equal(successSwap.entry.details.effectiveSettings?.deviceId, 'iphone-cam');
+  assert.equal(successSwap.entry.details.activeTrackLabel, 'iPhone Camera');
+  assert.equal(faceTimeTrack.stopCount, 1);
+  assert.equal(events.includes('reconnected'), true);
+
+  sm.disposeAll();
+});
+

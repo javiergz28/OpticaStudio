@@ -83,7 +83,13 @@ import {
 } from './engine/processingContext';
 import { resolveEffectiveLayerProcessing } from './engine/sceneEngine';
 import type { PreferredCompositorBackend } from './engine/studioCoordinator';
-import type { MediaStreamLike } from './engine/sourceManager';
+import type { MediaDeviceDescriptor, MediaStreamLike } from './engine/sourceManager';
+import {
+  DeviceRefreshSequencer,
+  normalizeDeviceCatalog,
+  resolveEffectiveStudioCameraState,
+  resolveStudioCameraTarget,
+} from './engine/deviceCatalog';
 import {
   computeKeyboardNudgeTransform,
   isVisualSourceEditable,
@@ -178,9 +184,9 @@ export default function App() {
   // Streams & Hardware
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'live' | 'error'>('idle');
   const [cameraErrorMsg, setCameraErrorMsg] = useState<string | null>(null);
-  const [cameraLabel, setCameraLabel] = useState<string>('FaceTime HD');
-  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
-  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [cameraLabel, setCameraLabel] = useState<string>('Sin cámara');
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceDescriptor[]>([]);
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceDescriptor[]>([]);
   const [selectedVideoId, setSelectedVideoId] = useState<string>('');
   const [selectedAudioId, setSelectedAudioId] = useState<string>('');
   const [hardwareFocusSupported, setHardwareFocusSupported] = useState(false);
@@ -426,6 +432,60 @@ export default function App() {
       setSelectedStudioLayerId(null);
     }
   }, [studioEngine.engineMode, activeStudioScene, selectedStudioLayerId]);
+
+  const studioCameraTarget = useMemo(
+    () =>
+      studioEngine.engineMode === 'studio'
+        ? resolveStudioCameraTarget({
+            activeScene: activeStudioScene,
+            projectSources: studioEngine.projectSources,
+            selectedLayerId: selectedStudioLayerId,
+          })
+        : null,
+    [
+      studioEngine.engineMode,
+      activeStudioScene,
+      studioEngine.projectSources,
+      selectedStudioLayerId,
+    ]
+  );
+
+  const studioCameraUi = useMemo(() => {
+    if (studioEngine.engineMode !== 'studio') return null;
+    const runtimeEntry = studioCameraTarget
+      ? studioEngine
+          .getActiveSourceRuntimeEntries()
+          .find((e) => e.source.id === studioCameraTarget.id)
+      : undefined;
+    return resolveEffectiveStudioCameraState({
+      targetSource: studioCameraTarget,
+      runtimeEntry,
+      videoDevices,
+    });
+  }, [
+    studioEngine,
+    studioEngine.engineMode,
+    studioEngine.sources,
+    studioCameraTarget,
+    videoDevices,
+  ]);
+
+  const effectiveCameraStatus =
+    studioEngine.engineMode === 'studio' && studioCameraUi
+      ? studioCameraUi.status
+      : cameraStatus;
+  const effectiveCameraLabel =
+    studioEngine.engineMode === 'studio' && studioCameraUi
+      ? studioCameraUi.cameraLabel
+      : cameraLabel;
+  const effectiveSelectedVideoId =
+    studioEngine.engineMode === 'studio' && studioCameraUi
+      ? studioCameraUi.activeDeviceId
+      : selectedVideoId;
+  const effectiveCameraErrorMsg =
+    studioEngine.engineMode === 'studio' && studioCameraUi
+      ? studioCameraUi.errorMessage
+      : cameraErrorMsg;
 
   const activeStudioProcessingTarget = useMemo<{
     scene: StudioScene;
@@ -764,22 +824,69 @@ export default function App() {
     }
   }, [uiBackground.mode, uiBackground.useAi, activeTab, studioEngine.engineMode]);
 
+  const deviceRefreshSeqRef = useRef<DeviceRefreshSequencer>(new DeviceRefreshSequencer());
+
   const refreshDevices = useCallback(async (): Promise<{
-    vids: MediaDeviceInfo[];
-    auds: MediaDeviceInfo[];
+    vids: MediaDeviceDescriptor[];
+    auds: MediaDeviceDescriptor[];
+    videoPermissionsPending: boolean;
+    audioPermissionsPending: boolean;
   }> => {
-    if (!navigator.mediaDevices?.enumerateDevices) return { vids: [], auds: [] };
+    const token = deviceRefreshSeqRef.current.nextToken();
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      return {
+        vids: [],
+        auds: [],
+        videoPermissionsPending: false,
+        audioPermissionsPending: false,
+      };
+    }
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
-      const vids = devices.filter((d) => d.kind === 'videoinput');
-      const auds = devices.filter((d) => d.kind === 'audioinput');
-      setVideoDevices(vids);
-      setAudioDevices(auds);
-      return { vids, auds };
+      const catalog = normalizeDeviceCatalog(devices);
+      if (deviceRefreshSeqRef.current.isLatest(token)) {
+        setVideoDevices(catalog.videoDevices);
+        setAudioDevices(catalog.audioDevices);
+      }
+      return {
+        vids: catalog.videoDevices,
+        auds: catalog.audioDevices,
+        videoPermissionsPending: catalog.videoPermissionsPending,
+        audioPermissionsPending: catalog.audioPermissionsPending,
+      };
     } catch {
-      return { vids: [], auds: [] };
+      return {
+        vids: [],
+        auds: [],
+        videoPermissionsPending: false,
+        audioPermissionsPending: false,
+      };
     }
   }, []);
+
+  useEffect(() => {
+    const seq = deviceRefreshSeqRef.current;
+    const unsubEngine = studioEngine.subscribeDevicesChanged((devices) => {
+      const token = seq.nextToken();
+      const catalog = normalizeDeviceCatalog(devices);
+      if (seq.isLatest(token)) {
+        setVideoDevices(catalog.videoDevices);
+        setAudioDevices(catalog.audioDevices);
+      }
+    });
+
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const onDeviceChange = () => {
+      void refreshDevices();
+    };
+    md?.addEventListener?.('devicechange', onDeviceChange);
+
+    return () => {
+      seq.invalidate();
+      unsubEngine();
+      md?.removeEventListener?.('devicechange', onDeviceChange);
+    };
+  }, [studioEngine, refreshDevices]);
 
   // Persist user preferences in localStorage
   useEffect(() => {
@@ -946,17 +1053,20 @@ export default function App() {
       audioId?: string,
       resPreset: ResolutionPresetId = resolutionPreset,
       targetAspect: AspectRatioId = aspectRatio
-    ) => {
+    ): Promise<boolean> => {
       if (!navigator.mediaDevices?.getUserMedia) {
         setCameraStatus('error');
         setCameraErrorMsg('La cámara no está disponible en este entorno.');
-        return;
+        return false;
       }
 
-      // Stop previous tracks cleanly
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
-      }
+      const prevStream = mediaStreamRef.current;
+      const prevVideoTrack = prevStream?.getVideoTracks()[0];
+      const hasLivePrevStream = Boolean(
+        prevStream && prevVideoTrack && prevVideoTrack.readyState === 'live'
+      );
+      const prevDeviceId =
+        (prevVideoTrack?.getSettings ? prevVideoTrack.getSettings().deviceId : '') || '';
 
       const isPortraitTarget = targetAspect === '9:16';
       const baseH =
@@ -981,22 +1091,39 @@ export default function App() {
               ? 1
               : 16 / 9;
 
+      const requestedVideoId = videoId && videoId !== 'default' ? videoId : undefined;
+      const requestedAudioId = audioId && audioId !== 'default' ? audioId : undefined;
+
       const constraints: MediaStreamConstraints = {
         video: {
-          deviceId: videoId ? { exact: videoId } : undefined,
+          deviceId: requestedVideoId ? { exact: requestedVideoId } : undefined,
           width: { ideal: isPortraitTarget ? baseH : baseW },
           height: { ideal: isPortraitTarget ? baseW : baseH },
           aspectRatio: { ideal: idealAspect },
           frameRate: { ideal: 30 },
         },
-        audio: audioId
-          ? { deviceId: { exact: audioId }, echoCancellation: true, noiseSuppression: true }
+        audio: requestedAudioId
+          ? { deviceId: { exact: requestedAudioId }, echoCancellation: true, noiseSuppression: true }
           : { echoCancellation: true, noiseSuppression: true },
       };
 
+      let candidateStream: MediaStream | null = null;
       try {
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
-        mediaStreamRef.current = stream;
+        candidateStream = await navigator.mediaDevices.getUserMedia(constraints);
+        const vTrack = candidateStream.getVideoTracks()[0];
+        const aTrack = candidateStream.getAudioTracks()[0];
+        if (!vTrack) {
+          throw new Error('No se obtuvo pista de vídeo de la cámara seleccionada.');
+        }
+        const vSettings = vTrack.getSettings ? vTrack.getSettings() : {};
+        const aSettings = aTrack?.getSettings ? aTrack.getSettings() : {};
+        if (requestedVideoId && vSettings.deviceId && vSettings.deviceId !== requestedVideoId) {
+          const mismatchErr = new Error(
+            'El sistema devolvió un dispositivo distinto a la cámara solicitada.'
+          );
+          mismatchErr.name = 'OverconstrainedError';
+          throw mismatchErr;
+        }
 
         if (!videoElRef.current) {
           const v = document.createElement('video');
@@ -1004,8 +1131,16 @@ export default function App() {
           v.muted = true;
           videoElRef.current = v;
         }
-        videoElRef.current.srcObject = stream;
+        videoElRef.current.srcObject = candidateStream;
         await videoElRef.current.play();
+
+        mediaStreamRef.current = candidateStream;
+        if (prevStream && prevStream !== candidateStream) {
+          const newTrackSet = new Set(candidateStream.getTracks());
+          prevStream.getTracks().forEach((t) => {
+            if (!newTrackSet.has(t)) t.stop();
+          });
+        }
 
         const vidW = videoElRef.current.videoWidth;
         const vidH = videoElRef.current.videoHeight;
@@ -1013,29 +1148,22 @@ export default function App() {
           setSensorSize({ w: vidW, h: vidH });
         }
 
-        const vTrack = stream.getVideoTracks()[0];
-        const aTrack = stream.getAudioTracks()[0];
-        const vSettings = vTrack?.getSettings ? vTrack.getSettings() : {};
-        const aSettings = aTrack?.getSettings ? aTrack.getSettings() : {};
-
-        if (vTrack) {
-          setCameraLabel(vTrack.label || 'Cámara MacBook');
-          const caps = vTrack.getCapabilities ? vTrack.getCapabilities() : {};
-          setHardwareFocusSupported('focusMode' in caps || 'focusDistance' in caps);
-          if (vSettings.width && vSettings.height && (!vidW || !vidH)) {
-            setSensorSize({ w: vSettings.width, h: vSettings.height });
-          }
+        setCameraLabel(vTrack.label || 'Cámara conectada');
+        const caps = vTrack.getCapabilities ? vTrack.getCapabilities() : {};
+        setHardwareFocusSupported('focusMode' in caps || 'focusDistance' in caps);
+        if (vSettings.width && vSettings.height && (!vidW || !vidH)) {
+          setSensorSize({ w: vSettings.width, h: vSettings.height });
         }
 
         const { vids } = await refreshDevices();
-        const activeVidId = vSettings.deviceId || videoId || '';
-        const activeAudId = aSettings.deviceId || audioId || '';
+        const activeVidId = vSettings.deviceId || requestedVideoId || '';
+        const activeAudId = aSettings.deviceId || requestedAudioId || '';
         if (activeVidId) setSelectedVideoId(activeVidId);
         if (activeAudId) setSelectedAudioId(activeAudId);
 
         // On macOS, Continuity Camera (iPhone) or virtual cameras can hijack default and stream vertically.
         // If no specific camera was requested yet, automatically switch to the MacBook's built-in landscape camera.
-        if (!videoId && vTrack && vids.length > 1) {
+        if (!requestedVideoId && vids.length > 1) {
           const label = vTrack.label || '';
           const isPortraitFeed = vidW > 0 && vidH > 0 && vidW < vidH;
           const isSecondaryOrPhoneCam =
@@ -1049,26 +1177,157 @@ export default function App() {
                 !/iphone|ipad|continuity|desk view|obs|virtual/i.test(d.label)
             );
             if (macCam?.deviceId) {
-              return startCameraStream(macCam.deviceId, activeAudId || audioId, resPreset, targetAspect);
+              return startCameraStream(
+                macCam.deviceId,
+                activeAudId || requestedAudioId,
+                resPreset,
+                targetAspect
+              );
             }
           }
         }
 
-        setupAudioAnalyser(stream);
+        setupAudioAnalyser(candidateStream);
         setCameraStatus('live');
         setCameraErrorMsg(null);
+        return true;
       } catch (err) {
-        // Report camera errors without synthetic camera content
-        setCameraStatus('error');
-        const msg =
-          err instanceof Error && err.name === 'NotAllowedError'
+        if (candidateStream && candidateStream !== prevStream) {
+          candidateStream.getTracks().forEach((t) => t.stop());
+        }
+        const errName = err instanceof Error ? err.name : '';
+        const friendlyMsg =
+          errName === 'NotAllowedError'
             ? 'Permiso de cámara denegado. Revisa Privacidad y seguridad de macOS.'
-            : 'No se detectó una cámara activa. Conecta o selecciona una cámara.';
-        setCameraErrorMsg(msg);
+            : errName === 'NotReadableError'
+              ? 'La cámara seleccionada está ocupada o no pudo iniciarse.'
+              : errName === 'OverconstrainedError' || errName === 'NotFoundError'
+                ? 'La cámara solicitada no está disponible o no coincide con la selección.'
+                : 'No se pudo iniciar la cámara seleccionada.';
+
+        void refreshDevices();
+
+        if (hasLivePrevStream && prevStream) {
+          mediaStreamRef.current = prevStream;
+          if (videoElRef.current && videoElRef.current.srcObject !== prevStream) {
+            videoElRef.current.srcObject = prevStream;
+            void videoElRef.current.play().catch(() => {});
+          }
+          if (prevDeviceId) setSelectedVideoId(prevDeviceId);
+          setCameraStatus('live');
+          showToast(`${friendlyMsg} Se mantuvo la cámara activa anterior.`);
+          return false;
+        }
+
+        setCameraStatus('error');
+        setCameraErrorMsg(friendlyMsg);
+        return false;
       }
     },
-    [aspectRatio, refreshDevices, resolutionPreset, setupAudioAnalyser]
+    [aspectRatio, refreshDevices, resolutionPreset, setupAudioAnalyser, showToast]
   );
+
+  const handleSelectVideoDevice = useCallback(
+    async (nextDeviceId: string) => {
+      if (!nextDeviceId) return;
+      if (isRecording) {
+        showToast('No se permite cambiar la cámara durante una grabación activa');
+        return;
+      }
+
+      if (engineModeRef.current === 'studio') {
+        const engine = studioEngineRef.current;
+        const target = resolveStudioCameraTarget({
+          activeScene: activeStudioScene,
+          projectSources: engine.projectSources,
+          selectedLayerId: selectedStudioLayerId,
+        });
+        if (!target) {
+          showToast('No hay una fuente de cámara activa en esta escena');
+          return;
+        }
+        const chosen = videoDevices.find((d) => d.deviceId === nextDeviceId);
+        const res = await engine.switchCameraSourceDevice(
+          target.id,
+          nextDeviceId,
+          chosen?.label
+        );
+        await refreshDevices();
+        if (!res.ok) {
+          showToast(res.reason || 'No se pudo cambiar a la cámara seleccionada');
+          return;
+        }
+        if (res.activeDeviceId) {
+          setSelectedVideoId(res.activeDeviceId);
+        }
+        const activeLabel =
+          chosen?.label || res.entry?.details.activeTrackLabel || target.name;
+        showToast(`Cámara activa: ${activeLabel}`);
+        return;
+      }
+
+      await startCameraStream(
+        nextDeviceId,
+        selectedAudioId || undefined,
+        resolutionPreset,
+        aspectRatio
+      );
+    },
+    [
+      isRecording,
+      activeStudioScene,
+      selectedStudioLayerId,
+      videoDevices,
+      refreshDevices,
+      startCameraStream,
+      selectedAudioId,
+      resolutionPreset,
+      aspectRatio,
+      showToast,
+    ]
+  );
+
+  const handleRetryCamera = useCallback(async () => {
+    if (engineModeRef.current === 'studio') {
+      const engine = studioEngineRef.current;
+      const target = resolveStudioCameraTarget({
+        activeScene: activeStudioScene,
+        projectSources: engine.projectSources,
+        selectedLayerId: selectedStudioLayerId,
+      });
+      if (!target) {
+        showToast('Añade una fuente de cámara desde Fuentes → Añadir fuente');
+        return;
+      }
+      const entry = await engine.reconnectSource(target.id, true);
+      await refreshDevices();
+      if (entry?.state.status === 'live') {
+        showToast(
+          `Cámara conectada: ${entry.details.activeTrackLabel || target.name}`
+        );
+      } else if (entry?.state.errorMessage) {
+        showToast(entry.state.errorMessage);
+      }
+      return;
+    }
+
+    await startCameraStream(
+      selectedVideoId || undefined,
+      selectedAudioId || undefined,
+      resolutionPreset,
+      aspectRatio
+    );
+  }, [
+    activeStudioScene,
+    selectedStudioLayerId,
+    refreshDevices,
+    startCameraStream,
+    selectedVideoId,
+    selectedAudioId,
+    resolutionPreset,
+    aspectRatio,
+    showToast,
+  ]);
 
   useEffect(() => {
     const unsubscribe = studioEngine.subscribeProcessingInvalidation((ev) => {
@@ -1113,16 +1372,14 @@ export default function App() {
   // Sync camera/audio UI status when Studio Engine owns live hardware
   useEffect(() => {
     if (studioEngine.engineMode !== 'studio') return;
-    if (studioEngine.hasLiveCameraSource) {
-      setCameraStatus('live');
-      setCameraErrorMsg(null);
-      const vid = studioEngine.getActiveCameraVideoElement();
-      if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
-        setSensorSize({ w: vid.videoWidth, h: vid.videoHeight });
-      }
-      void refreshDevices();
-    } else if (cameraStatus === 'live') {
-      setCameraStatus('idle');
+    if (studioCameraUi?.sensorSize) {
+      setSensorSize(studioCameraUi.sensorSize);
+    }
+    if (studioCameraUi?.activeDeviceId && studioCameraUi.activeDeviceId !== selectedVideoId) {
+      setSelectedVideoId(studioCameraUi.activeDeviceId);
+    }
+    if (studioCameraUi?.cameraLabel && studioCameraUi.cameraLabel !== cameraLabel) {
+      setCameraLabel(studioCameraUi.cameraLabel);
     }
     if (!audioAnalyserRef.current) {
       const tracks = studioEngine.getActiveAudioMediaTracks();
@@ -1131,14 +1388,19 @@ export default function App() {
       }
     }
   }, [
-    studioEngine.engineMode,
-    studioEngine.hasLiveCameraSource,
-    studioEngine.sources,
-    cameraStatus,
-    refreshDevices,
-    setupAudioAnalyser,
     studioEngine,
+    studioEngine.engineMode,
+    studioEngine.sources,
+    studioCameraUi,
+    selectedVideoId,
+    cameraLabel,
+    setupAudioAnalyser,
   ]);
+
+  useEffect(() => {
+    if (studioEngine.engineMode !== 'studio') return;
+    void refreshDevices();
+  }, [studioEngine.engineMode, studioEngine.hasLiveCameraSource, refreshDevices]);
 
   // Apply hardware focus constraints if supported by MacBook/USB camera
   useEffect(() => {
@@ -1282,8 +1544,14 @@ export default function App() {
       secondaryVideoElRef.current.srcObject = null;
     }
 
+    const ok = await startCameraStream(
+      nextPrimary,
+      selectedAudioId || undefined,
+      resolutionPreset,
+      aspectRatio
+    );
+    if (!ok) return;
     setSelectedVideoId(nextPrimary);
-    await startCameraStream(nextPrimary, selectedAudioId, resolutionPreset, aspectRatio);
     setDualCam((p) => ({ ...p, enabled: true, deviceId: prevPrimary }));
     showToast('Planos de cámara intercambiados');
   }, [
@@ -1927,6 +2195,7 @@ export default function App() {
         if (videoElRef.current) videoElRef.current.srcObject = null;
         if (screenVideoElRef.current) screenVideoElRef.current.srcObject = null;
         setIsScreenPipActive(false);
+        void refreshDevices();
         showToast('Studio Engine (Experimental) activado con ProgramCanvas');
         return;
       }
@@ -1984,6 +2253,7 @@ export default function App() {
       aspectRatio,
       setupAudioAnalyser,
       startCameraStream,
+      refreshDevices,
       showToast,
     ]
   );
@@ -2909,7 +3179,9 @@ export default function App() {
     onAuthorizeDisplaySource: (sourceId?: string) =>
       void handleAuthorizeStudioDisplaySource(sourceId),
     onReconnectSource: (sourceId: string) =>
-      void studioEngine.reconnectSource(sourceId, true),
+      void studioEngine.reconnectSource(sourceId, true).finally(() => {
+        void refreshDevices();
+      }),
     onAddDisplaySource: (kind: 'screen' | 'window') =>
       handleAddStudioDisplaySource(kind),
     onChangeBackendPreference: handleChangeStudioBackend,
@@ -2973,8 +3245,11 @@ export default function App() {
     },
     onRemoveLayer: (sceneId, layerId) =>
       studioEngine.removeSceneLayer(sceneId, layerId),
-    onAddRealSource: (sceneId, request) =>
-      studioEngine.addRealSourceToScene(sceneId, request),
+    onAddRealSource: async (sceneId, request) => {
+      const res = await studioEngine.addRealSourceToScene(sceneId, request);
+      void refreshDevices();
+      return res;
+    },
     onAddExistingSourceToScene: (sceneId, sourceId, opts) =>
       studioEngine.addExistingSourceToScene(sceneId, sourceId, opts),
     onRenameProjectSource: (sourceId, newName) =>
@@ -2982,6 +3257,7 @@ export default function App() {
     onRemoveSourceSafely: (sourceId) =>
       studioEngine.removeProjectSourceSafely(sourceId),
     onEnumerateDevices: () => studioEngine.enumerateAvailableDevices(),
+    onSubscribeDevicesChanged: studioEngine.subscribeDevicesChanged,
     onUndo: async () => {
       const res = await studioEngine.undoComposition();
       if (res.ok) {
@@ -3003,17 +3279,8 @@ export default function App() {
           activeTab={activeTab}
           onSelectTab={handleSelectWorkspaceTab}
           galleryCount={galleryItems.length}
-          cameraStatus={cameraStatus}
-          onConnectCamera={() => {
-            if (studioEngine.engineMode === 'studio') {
-              const camSrc = studioEngine.sources.find((s) => s.kind === 'camera');
-              if (camSrc) {
-                void studioEngine.reconnectSource(camSrc.id, true);
-              }
-            } else {
-              void startCameraStream(selectedVideoId, selectedAudioId);
-            }
-          }}
+          cameraStatus={effectiveCameraStatus}
+          onConnectCamera={() => void handleRetryCamera()}
           onQuickCapture={() => triggerPhotoCapture()}
           inspectorCollapsed={inspectorCollapsed}
           onToggleInspectorCollapsed={() => setInspectorCollapsed((v) => !v)}
@@ -3034,19 +3301,12 @@ export default function App() {
       )}
 
       {/* Camera permission info strip (only shown if camera isn't live yet) */}
-      {!cinemaMode && cameraStatus !== 'live' && cameraErrorMsg && (
+      {!cinemaMode && effectiveCameraStatus !== 'live' && effectiveCameraErrorMsg && (
         <div className="studio-chrome-bar border-b border-[var(--border-hairline)] px-4 py-1.5 flex items-center justify-between gap-4 text-xs shrink-0">
-          <span className="text-[var(--text-secondary)] truncate">{cameraErrorMsg}</span>
+          <span className="text-[var(--text-secondary)] truncate">{effectiveCameraErrorMsg}</span>
           <button
             type="button"
-            onClick={() => {
-              if (studioEngine.engineMode === 'studio') {
-                const camSrc = studioEngine.sources.find((s) => s.kind === 'camera');
-                if (camSrc) void studioEngine.reconnectSource(camSrc.id, true);
-              } else {
-                void startCameraStream(selectedVideoId, selectedAudioId);
-              }
-            }}
+            onClick={() => void handleRetryCamera()}
             className="text-[var(--accent-blue)] hover:underline font-semibold whitespace-nowrap shrink-0 cursor-pointer"
           >
             Reintentar permiso de cámara
@@ -3083,12 +3343,16 @@ export default function App() {
             preferences={appearance.leftPanel}
             onUpdatePreferences={appearance.updateLeftPanel}
             studioEnginePanel={studioEnginePanelProps}
-            cameraStatus={cameraStatus}
-            cameraLabel={cameraLabel}
+            cameraStatus={effectiveCameraStatus}
+            cameraLabel={effectiveCameraLabel}
             isScreenPipActive={isScreenPipActive}
             isDualCamActive={dualCam.enabled}
             onToggleScreenPip={() => void toggleScreenPip()}
-            onReconnectSource={(sourceId) => void studioEngine.reconnectSource(sourceId, true)}
+            onReconnectSource={(sourceId) =>
+              void studioEngine.reconnectSource(sourceId, true).finally(() => {
+                void refreshDevices();
+              })
+            }
             isTransparentCutoutActive={uiBackground.mode === 'transparent'}
             onOpenRecordingLab={() => {
               setActiveTab('record');
@@ -3110,13 +3374,19 @@ export default function App() {
           resolutionWidth={studioEngine.engineMode === 'studio' ? studioEngine.outputWidth : dims.w}
           resolutionHeight={studioEngine.engineMode === 'studio' ? studioEngine.outputHeight : dims.h}
           sensorSize={sensorSize}
-          cameraStatus={cameraStatus}
-          cameraLabel={cameraLabel}
+          cameraStatus={effectiveCameraStatus}
+          cameraLabel={effectiveCameraLabel}
           videoDevices={videoDevices}
-          selectedVideoId={selectedVideoId}
+          selectedVideoId={effectiveSelectedVideoId}
           onSelectVideoDevice={(id) => {
-            setSelectedVideoId(id);
-            startCameraStream(id, selectedAudioId, resolutionPreset, aspectRatio);
+            void handleSelectVideoDevice(id);
+          }}
+          onRefreshDevices={() => {
+            void refreshDevices();
+          }}
+          cameraErrorMsg={effectiveCameraErrorMsg}
+          onRetryCamera={() => {
+            void handleRetryCamera();
           }}
           rotation={rotation}
           onRotate90={() => setRotation((r) => ((r + 90) % 360) as RotationDeg)}
@@ -3240,16 +3510,20 @@ export default function App() {
             onChangeTab={setActiveTab}
             videoDevices={videoDevices}
             audioDevices={audioDevices}
-            selectedVideoId={selectedVideoId}
+            selectedVideoId={effectiveSelectedVideoId}
             selectedAudioId={selectedAudioId}
             sensorSize={sensorSize}
-            cameraStatus={cameraStatus}
-            onRefreshDevices={() => refreshDevices()}
+            cameraStatus={effectiveCameraStatus}
+            cameraLabel={effectiveCameraLabel}
+            cameraErrorMsg={effectiveCameraErrorMsg}
+            onRetryCamera={() => {
+              void handleRetryCamera();
+            }}
+            onRefreshDevices={() => {
+              void refreshDevices();
+            }}
             onSelectVideoDevice={(id) => {
-              setSelectedVideoId(id);
-              if (studioEngine.engineMode !== 'studio') {
-                void startCameraStream(id, selectedAudioId, resolutionPreset, aspectRatio);
-              }
+              void handleSelectVideoDevice(id);
             }}
             onSelectAudioDevice={(id) => {
               setSelectedAudioId(id);

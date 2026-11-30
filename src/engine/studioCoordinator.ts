@@ -59,6 +59,7 @@ import {
   type MediaStreamLike,
   type MediaStreamTrackLike,
   type PlatformMediaCapabilities,
+  type SourceErrorCode,
   type SourceManagerOptions,
   type SourceRuntimeEntry,
 } from './sourceManager';
@@ -121,6 +122,8 @@ export interface StudioDiagnosticsSnapshot {
     consumers: number;
     hasVideoTrack: boolean;
     hasAudioTrack: boolean;
+    activeDeviceId?: string;
+    activeTrackLabel?: string | null;
     errorMessage?: string;
     disconnectionReason: string;
   }>;
@@ -249,6 +252,18 @@ export interface RemoveSourceResult {
   removed: boolean;
   usageCount: number;
   reason?: string;
+}
+
+export interface SwitchCameraSourceResult {
+  ok: boolean;
+  source?: StudioSource;
+  entry?: SourceRuntimeEntry | null;
+  unchanged?: boolean;
+  blockedByRecording?: boolean;
+  canceled?: boolean;
+  errorCode?: SourceErrorCode;
+  reason?: string;
+  activeDeviceId?: string;
 }
 
 export type ProcessingInvalidationEvent =
@@ -483,6 +498,9 @@ export class StudioCoordinator {
   private readonly processingInvalidationListeners = new Set<
     (event: ProcessingInvalidationEvent) => void
   >();
+  private readonly devicesChangedListeners = new Set<
+    (devices: MediaDeviceDescriptor[]) => void
+  >();
 
   constructor(options: StudioCoordinatorOptions = {}) {
     this.storageAdapter = options.storageAdapter ?? createBrowserStudioStorageAdapter();
@@ -522,7 +540,21 @@ export class StudioCoordinator {
 
     this.unsubscribeSources = this.sourceManager.subscribe((ev) => {
       if (this.disposed) return;
+      if (ev.type === 'devices-changed') {
+        const snapshot = (ev.devices ?? []).map((d) => ({ ...d }));
+        for (const listener of this.devicesChangedListeners) {
+          try {
+            listener(snapshot);
+          } catch {
+            // Isolate subscriber errors
+          }
+        }
+        return;
+      }
       if (ev.type === 'disconnected' || ev.type === 'reconnected') {
+        this.compositor?.invalidateSourceFrameCache(ev.sourceId, {
+          preserveLastAvailableFrame: ev.type === 'disconnected',
+        });
         this.emitProcessingInvalidate({
           type: 'source-stream-changed',
           sourceId: ev.sourceId,
@@ -533,6 +565,15 @@ export class StudioCoordinator {
         this.onStateChange?.();
       }
     });
+  }
+
+  subscribeDevicesChanged(
+    listener: (devices: MediaDeviceDescriptor[]) => void
+  ): () => void {
+    this.devicesChangedListeners.add(listener);
+    return () => {
+      this.devicesChangedListeners.delete(listener);
+    };
   }
 
   subscribeProcessingInvalidation(
@@ -1084,11 +1125,97 @@ export class StudioCoordinator {
 
   async reconnectSource(sourceId: string, force = false): Promise<SourceRuntimeEntry | null> {
     const entry = await this.sourceManager.reconnectSource(sourceId, { force });
+    this.compositor?.invalidateSourceFrameCache(sourceId);
     this.emitProcessingInvalidate({ type: 'source-stream-changed', sourceId });
     this.syncCompositorRuntime();
     this.compositor?.renderFrameNow();
     this.onStateChange?.();
     return entry;
+  }
+
+  /**
+   * Cambia de forma segura y transaccional la cámara física (`deviceId`) de una fuente `camera`
+   * en Studio Engine, preservando `sourceId`, escenas, capas, transformaciones, filtros, overrides,
+   * audio y la misma superficie `ProgramCanvas`.
+   */
+  async switchCameraSourceDevice(
+    sourceId: string,
+    deviceId: string,
+    deviceLabelHint?: string
+  ): Promise<SwitchCameraSourceResult> {
+    if (this.disposed) {
+      return { ok: false, reason: 'Coordinador liberado.' };
+    }
+    if (this.recordingLocked) {
+      return {
+        ok: false,
+        blockedByRecording: true,
+        reason: 'Bloqueado: no se puede cambiar la cámara durante una grabación activa.',
+      };
+    }
+
+    const existingSource = this.project.sources.find(
+      (s) => s.id === sourceId && s.kind === 'camera'
+    );
+    if (!existingSource || existingSource.kind !== 'camera') {
+      return {
+        ok: false,
+        errorCode: 'device-not-found',
+        reason: 'No se encontró la fuente de cámara solicitada en el proyecto.',
+      };
+    }
+
+    this.sourceManager.syncProjectDefinitions(this.project);
+    const swapRes = await this.sourceManager.switchCameraDevice(sourceId, {
+      deviceId,
+      deviceLabelHint,
+      preferredWidth: existingSource.preferredWidth,
+      preferredHeight: existingSource.preferredHeight,
+      preferredFps: existingSource.preferredFps,
+    });
+
+    if (!swapRes.ok) {
+      this.syncCompositorRuntime();
+      this.onStateChange?.();
+      return {
+        ok: false,
+        entry: swapRes.entry,
+        canceled: swapRes.canceled,
+        errorCode: swapRes.errorCode,
+        reason: swapRes.reason || 'No se pudo cambiar a la cámara seleccionada.',
+        activeDeviceId: swapRes.activeDeviceId,
+      };
+    }
+
+    const resolvedDeviceId = swapRes.activeDeviceId || deviceId || existingSource.deviceId;
+    const resolvedLabel =
+      deviceLabelHint?.trim() ||
+      swapRes.entry?.details.activeTrackLabel ||
+      existingSource.deviceLabelHint;
+
+    this.project = updateSource(this.project, sourceId, (src) =>
+      src.kind === 'camera'
+        ? {
+            ...src,
+            deviceId: resolvedDeviceId,
+            deviceLabelHint: resolvedLabel,
+          }
+        : src
+    );
+    this.sourceManager.syncProjectDefinitions(this.project);
+    this.saver.schedule(this.project);
+
+    this.syncCompositorSceneAndRuntime();
+    this.compositor?.renderFrameNow();
+    this.onStateChange?.();
+
+    return {
+      ok: true,
+      source: this.project.sources.find((s) => s.id === sourceId),
+      entry: swapRes.entry,
+      unchanged: swapRes.unchanged,
+      activeDeviceId: resolvedDeviceId,
+    };
   }
 
   setProcessedCameraSurface(frame: ProcessedLayerSurface | null): void {
@@ -2752,6 +2879,10 @@ export class StudioCoordinator {
         consumers: e.details.referenceCount,
         hasVideoTrack: e.details.hasVideoTrack,
         hasAudioTrack: e.details.hasAudioTrack,
+        activeDeviceId:
+          e.details.effectiveSettings?.deviceId ||
+          ('deviceId' in e.source ? e.source.deviceId : undefined),
+        activeTrackLabel: e.details.activeTrackLabel ?? null,
         errorMessage: e.state.errorMessage,
         disconnectionReason: e.details.disconnectionReason,
       })),
@@ -2774,6 +2905,7 @@ export class StudioCoordinator {
 
     this.emitProcessingInvalidate({ type: 'disposed' });
     this.processingInvalidationListeners.clear();
+    this.devicesChangedListeners.clear();
 
     this.compositor?.dispose();
     this.compositor = null;

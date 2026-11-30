@@ -73,6 +73,7 @@ import {
 import type { HistogramData } from '../utils/canvasProcessor';
 import type { EngineCompatibilityItem, EngineMode } from '../engine/engineCompatibility';
 import type { CompositorBackendKind } from '../engine/programCompositor';
+import type { MediaDeviceDescriptor } from '../engine/sourceManager';
 import type {
   AddRealSourceRequest,
   AddRealSourceResult,
@@ -217,7 +218,10 @@ export interface StudioEnginePanelProps {
     newName: string
   ) => { ok: boolean; reason?: string };
   onRemoveSourceSafely?: (sourceId: string) => Promise<RemoveSourceResult>;
-  onEnumerateDevices?: () => Promise<Array<{ deviceId: string; kind: string; label: string }>>;
+  onEnumerateDevices?: () => Promise<MediaDeviceDescriptor[]>;
+  onSubscribeDevicesChanged?: (
+    listener: (devices: MediaDeviceDescriptor[]) => void
+  ) => () => void;
   onUndo?: () => Promise<void> | void;
   onRedo?: () => Promise<void> | void;
 }
@@ -225,12 +229,15 @@ export interface StudioEnginePanelProps {
 interface SidebarControlsProps {
   activeTab: WorkspaceTab;
   onChangeTab: (tab: WorkspaceTab) => void;
-  videoDevices: MediaDeviceInfo[];
-  audioDevices: MediaDeviceInfo[];
+  videoDevices: MediaDeviceDescriptor[];
+  audioDevices: MediaDeviceDescriptor[];
   selectedVideoId: string;
   selectedAudioId: string;
   sensorSize: { w: number; h: number };
   cameraStatus: 'idle' | 'live' | 'error';
+  cameraLabel?: string;
+  cameraErrorMsg?: string | null;
+  onRetryCamera?: () => void;
   onRefreshDevices: () => void;
   onSelectVideoDevice: (id: string) => void;
   onSelectAudioDevice: (id: string) => void;
@@ -576,19 +583,58 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
               <div className="space-y-2">
                 <GlassSelect
                   aria-label="Seleccionar cámara principal"
-                  value={props.selectedVideoId}
-                  onChange={(e) => props.onSelectVideoDevice(e.target.value)}
+                  value={
+                    props.videoDevices.some((d) => d.deviceId === props.selectedVideoId)
+                      ? props.selectedVideoId
+                      : ''
+                  }
+                  disabled={props.isRecording || props.videoDevices.length === 0}
+                  onMouseDown={() => props.onRefreshDevices()}
+                  onFocus={() => props.onRefreshDevices()}
+                  onChange={(e) => {
+                    if (e.target.value) props.onSelectVideoDevice(e.target.value);
+                  }}
                 >
                   {props.videoDevices.length === 0 ? (
-                    <option value="">Cámara predeterminada (FaceTime HD)</option>
+                    <option value="">Sin cámaras detectadas o permiso pendiente</option>
                   ) : (
-                    props.videoDevices.map((d, idx) => (
-                      <option key={d.deviceId || idx} value={d.deviceId}>
-                        {d.label || `Cámara ${idx + 1}`}
-                      </option>
-                    ))
+                    <>
+                      {!props.videoDevices.some(
+                        (d) => d.deviceId === props.selectedVideoId
+                      ) && (
+                        <option value="" disabled>
+                          {props.cameraStatus === 'live' && props.cameraLabel
+                            ? props.cameraLabel
+                            : 'Seleccionar cámara...'}
+                        </option>
+                      )}
+                      {props.videoDevices.map((d, idx) => (
+                        <option key={d.deviceId || idx} value={d.deviceId}>
+                          {d.label || `Cámara ${idx + 1}`}
+                        </option>
+                      ))}
+                    </>
                   )}
                 </GlassSelect>
+                {props.isRecording && (
+                  <p className="px-1 text-[10px] text-[var(--text-tertiary)]">
+                    Selección bloqueada durante grabación activa.
+                  </p>
+                )}
+                {props.cameraStatus !== 'live' && props.cameraErrorMsg && (
+                  <div className="px-1 flex items-center justify-between gap-2 text-[10px]">
+                    <span className="text-rose-300 truncate">{props.cameraErrorMsg}</span>
+                    {props.onRetryCamera && (
+                      <button
+                        type="button"
+                        onClick={props.onRetryCamera}
+                        className="text-[var(--accent-blue)] hover:underline shrink-0 cursor-pointer"
+                      >
+                        Reintentar
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="flex items-center justify-between px-1 text-[11px] font-mono tabular-nums text-[var(--text-tertiary)]">
                   <span>
                     Sensor {props.sensorSize.w}×{props.sensorSize.h}
@@ -2216,17 +2262,35 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
             >
               <GlassSelect
                 label="Micrófono"
-                value={props.selectedAudioId}
-                onChange={(e) => props.onSelectAudioDevice(e.target.value)}
+                value={
+                  props.audioDevices.some((d) => d.deviceId === props.selectedAudioId)
+                    ? props.selectedAudioId
+                    : ''
+                }
+                disabled={props.isRecording || props.audioDevices.length === 0}
+                onMouseDown={() => props.onRefreshDevices()}
+                onFocus={() => props.onRefreshDevices()}
+                onChange={(e) => {
+                  if (e.target.value) props.onSelectAudioDevice(e.target.value);
+                }}
               >
                 {props.audioDevices.length === 0 ? (
-                  <option value="">Micrófono integrado MacBook</option>
+                  <option value="">Sin micrófonos detectados o permiso pendiente</option>
                 ) : (
-                  props.audioDevices.map((d, idx) => (
-                    <option key={d.deviceId || idx} value={d.deviceId}>
-                      {d.label || `Micrófono ${idx + 1}`}
-                    </option>
-                  ))
+                  <>
+                    {!props.audioDevices.some(
+                      (d) => d.deviceId === props.selectedAudioId
+                    ) && (
+                      <option value="" disabled>
+                        Seleccionar micrófono...
+                      </option>
+                    )}
+                    {props.audioDevices.map((d, idx) => (
+                      <option key={d.deviceId || idx} value={d.deviceId}>
+                        {d.label || `Micrófono ${idx + 1}`}
+                      </option>
+                    ))}
+                  </>
                 )}
               </GlassSelect>
 

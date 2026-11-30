@@ -202,6 +202,7 @@ export interface SourceRuntimeDetails {
   trackMuted: boolean;
   hasVideoTrack: boolean;
   hasAudioTrack: boolean;
+  activeTrackLabel?: string | null;
   effectiveSettings: MediaTrackSettingsSnapshot | null;
   capabilities: MediaTrackCapabilitiesSnapshot | null;
   sharedAudioFromSourceId: string | null;
@@ -232,6 +233,24 @@ export interface SourceReconnectOptions {
   linkedDisplaySourceId?: string;
 }
 
+export interface CameraDeviceSwitchOptions {
+  deviceId: string;
+  deviceLabelHint?: string;
+  preferredWidth?: number;
+  preferredHeight?: number;
+  preferredFps?: 30 | 60;
+}
+
+export interface CameraDeviceSwitchResult {
+  ok: boolean;
+  entry: SourceRuntimeEntry | null;
+  unchanged?: boolean;
+  canceled?: boolean;
+  errorCode?: SourceErrorCode;
+  reason?: string;
+  activeDeviceId?: string;
+}
+
 export interface SourceManagerEvent {
   type:
     | 'entry-registered'
@@ -241,10 +260,12 @@ export interface SourceManagerEvent {
     | 'reconnected'
     | 'disconnected'
     | 'released'
-    | 'disposed';
+    | 'disposed'
+    | 'devices-changed';
   sourceId: string;
   status: SourceExecutionStatus;
   entry?: SourceRuntimeEntry;
+  devices?: MediaDeviceDescriptor[];
 }
 
 export type SourceManagerListener = (event: SourceManagerEvent) => void;
@@ -493,6 +514,7 @@ interface InternalEntry {
     trackMuted: boolean;
     hasVideoTrack: boolean;
     hasAudioTrack: boolean;
+    activeTrackLabel: string | null;
     effectiveSettings: MediaTrackSettingsSnapshot | null;
     capabilities: MediaTrackCapabilitiesSnapshot | null;
     sharedAudioFromSourceId: string | null;
@@ -652,6 +674,7 @@ export class SourceManager {
         trackMuted: false,
         hasVideoTrack: false,
         hasAudioTrack: false,
+        activeTrackLabel: null,
         effectiveSettings: null,
         capabilities: null,
         sharedAudioFromSourceId: null,
@@ -829,6 +852,7 @@ export class SourceManager {
       entry.resources.videoElement = videoEl;
       entry.details.effectiveSettings = settings;
       entry.details.capabilities = capabilities;
+      entry.details.activeTrackLabel = primaryVideo.label?.trim() || null;
       if (settings?.width && settings.width > 0) entry.state.intrinsicWidth = settings.width;
       if (settings?.height && settings.height > 0) entry.state.intrinsicHeight = settings.height;
       if (settings?.frameRate && settings.frameRate > 0) entry.state.activeFps = settings.frameRate;
@@ -840,6 +864,7 @@ export class SourceManager {
     if (primaryAudio) {
       if (!primaryVideo) {
         entry.details.effectiveSettings = primaryAudio.getSettings?.() ?? null;
+        entry.details.activeTrackLabel = primaryAudio.label?.trim() || null;
         entry.state.intrinsicWidth = 0;
         entry.state.intrinsicHeight = 0;
       }
@@ -909,6 +934,7 @@ export class SourceManager {
     entry.resources.videoElement = null;
     entry.details.hasVideoTrack = false;
     entry.details.hasAudioTrack = false;
+    entry.details.activeTrackLabel = null;
     this.transitionState(entry, 'idle', {
       disconnectionReason: 'user-released',
       errorCode: null,
@@ -1058,6 +1084,333 @@ export class SourceManager {
       });
     }
     return result;
+  }
+
+  /**
+   * Cambia de forma transaccional el dispositivo físico (`deviceId`) de una fuente `camera` existente:
+   * - Adquiere primero el nuevo dispositivo solicitado (`exact`) sin cerrar la cámara activa actual.
+   * - Si falla, el usuario cancela o una operación más reciente lo reemplaza, conserva intacta la cámara previa.
+   * - Si tiene éxito, reemplaza la pista y el elemento `<video>` limpiando solo las pistas sin otros propietarios.
+   */
+  async switchCameraDevice(
+    sourceId: string,
+    options: CameraDeviceSwitchOptions
+  ): Promise<CameraDeviceSwitchResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        entry: null,
+        errorCode: 'initialization-failed',
+        reason: 'El gestor de fuentes está liberado.',
+      };
+    }
+
+    const entry = this.entries.get(sourceId);
+    if (!entry || entry.source.kind !== 'camera') {
+      return {
+        ok: false,
+        entry: entry ? this.toPublicEntry(entry) : null,
+        errorCode: 'device-not-found',
+        reason: 'No existe una fuente de cámara válida para cambiar de dispositivo.',
+      };
+    }
+
+    const currentCameraDef = entry.source;
+    const requestedDeviceId = options.deviceId?.trim() || 'default';
+    const currentEffectiveId =
+      entry.details.effectiveSettings?.deviceId?.trim() ||
+      (currentCameraDef.deviceId && currentCameraDef.deviceId !== 'default'
+        ? currentCameraDef.deviceId
+        : '');
+    const hadLiveStream =
+      (entry.state.status === 'live' || entry.state.status === 'paused') &&
+      Boolean(entry.resources.mediaStream) &&
+      entry.ownedTracks.some((t) => t.kind === 'video' && t.readyState !== 'ended');
+
+    if (
+      hadLiveStream &&
+      requestedDeviceId !== 'default' &&
+      currentEffectiveId === requestedDeviceId
+    ) {
+      if (options.deviceLabelHint !== undefined) {
+        entry.source = {
+          ...currentCameraDef,
+          deviceId: requestedDeviceId,
+          deviceLabelHint: options.deviceLabelHint,
+        };
+      }
+      return {
+        ok: true,
+        unchanged: true,
+        entry: this.toPublicEntry(entry),
+        activeDeviceId: currentEffectiveId,
+      };
+    }
+
+    const nextWidth = options.preferredWidth ?? currentCameraDef.preferredWidth;
+    const nextHeight = options.preferredHeight ?? currentCameraDef.preferredHeight;
+    const nextFps = options.preferredFps ?? currentCameraDef.preferredFps;
+
+    // Sin consumidores activos no abrimos hardware todavía; solo actualizamos la definición solicitada.
+    if (entry.consumers.size === 0) {
+      entry.source = {
+        ...currentCameraDef,
+        deviceId: requestedDeviceId,
+        deviceLabelHint: options.deviceLabelHint ?? currentCameraDef.deviceLabelHint,
+        preferredWidth: nextWidth,
+        preferredHeight: nextHeight,
+        preferredFps: nextFps,
+      };
+      return {
+        ok: true,
+        entry: this.toPublicEntry(entry),
+        activeDeviceId: requestedDeviceId,
+      };
+    }
+
+    const opToken = ++entry.operationToken;
+    const epoch = this.globalEpoch;
+
+    // Si otra fuente de cámara activa ya posee este deviceId, reutilizar su pista según política
+    const existingSameDevice =
+      requestedDeviceId !== 'default'
+        ? this.findLiveEntryByCameraDeviceId(requestedDeviceId, sourceId)
+        : null;
+    if (existingSameDevice) {
+      const existingTrack = existingSameDevice.resources.mediaStream?.getVideoTracks()[0];
+      const existingSettings = existingSameDevice.details.effectiveSettings;
+      const incompatible =
+        existingSettings?.width !== undefined &&
+        (existingSettings.width !== nextWidth ||
+          existingSettings.height !== nextHeight ||
+          existingSettings.frameRate !== nextFps);
+
+      if (incompatible && this.cameraDeviceConflictPolicy === 'reject-incompatible') {
+        return {
+          ok: false,
+          entry: this.toPublicEntry(entry),
+          errorCode: 'device-conflict',
+          reason: `La cámara ${requestedDeviceId} ya está en uso con otra resolución/FPS (${existingSettings?.width}x${existingSettings?.height}@${existingSettings?.frameRate}).`,
+          activeDeviceId: currentEffectiveId,
+        };
+      }
+
+      if (existingTrack && existingSameDevice.resources.mediaStream) {
+        const sharedStream = existingSameDevice.resources.mediaStream;
+        const nextVideoEl = this.createStreamVideoElementSafe(sharedStream);
+        if (nextVideoEl && this.mediaElements.attachStreamToVideo) {
+          await this.mediaElements.attachStreamToVideo(nextVideoEl, sharedStream);
+          if (!this.isOperationStillValid(entry, opToken, epoch)) {
+            this.cleanupVideoElement(nextVideoEl);
+            return {
+              ok: false,
+              canceled: true,
+              entry: this.entries.get(sourceId) ? this.toPublicEntry(entry) : null,
+              reason: 'Cambio de cámara cancelado por una operación posterior.',
+              activeDeviceId: currentEffectiveId,
+            };
+          }
+        }
+
+        this.releaseActiveEntryBindingsForSwap(entry);
+        entry.source = {
+          ...currentCameraDef,
+          deviceId: existingSettings?.deviceId || requestedDeviceId,
+          deviceLabelHint:
+            options.deviceLabelHint ??
+            existingSameDevice.details.activeTrackLabel ??
+            currentCameraDef.deviceLabelHint,
+          preferredWidth: nextWidth,
+          preferredHeight: nextHeight,
+          preferredFps: nextFps,
+        };
+        entry.resources.mediaStream = sharedStream;
+        entry.resources.videoElement = nextVideoEl;
+        entry.details.sharedVideoFromSourceId = existingSameDevice.source.id;
+        entry.details.hasVideoTrack = true;
+        entry.details.hasAudioTrack = false;
+        entry.details.trackMuted = false;
+        entry.details.effectiveSettings = existingSettings ? { ...existingSettings } : null;
+        entry.details.capabilities = existingSameDevice.details.capabilities
+          ? { ...existingSameDevice.details.capabilities }
+          : null;
+        entry.details.activeTrackLabel = existingSameDevice.details.activeTrackLabel;
+        entry.state.intrinsicWidth = existingSameDevice.state.intrinsicWidth;
+        entry.state.intrinsicHeight = existingSameDevice.state.intrinsicHeight;
+        entry.state.activeFps = existingSameDevice.state.activeFps;
+        this.registerTrackOwnership(entry, existingTrack, 'device-disconnected');
+        this.transitionState(entry, 'live', {
+          errorCode: null,
+          errorMessage: undefined,
+          disconnectionReason: 'none',
+        });
+
+        const snapshot = this.toPublicEntry(entry);
+        this.emit({
+          type: 'reconnected',
+          sourceId,
+          status: 'live',
+          entry: snapshot,
+        });
+        return {
+          ok: true,
+          entry: snapshot,
+          activeDeviceId: entry.details.effectiveSettings?.deviceId || requestedDeviceId,
+        };
+      }
+    }
+
+    let candidateStream: MediaStreamLike | null = null;
+    let candidateVideoEl: MediaVideoElementLike | null = null;
+
+    try {
+      const videoConstraints: MediaTrackConstraints = {
+        width: { ideal: nextWidth },
+        height: { ideal: nextHeight },
+        frameRate: { ideal: nextFps },
+        ...(requestedDeviceId !== 'default' ? { deviceId: { exact: requestedDeviceId } } : {}),
+      };
+
+      candidateStream = await this.mediaDevices.getUserMedia({
+        video: videoConstraints,
+        audio: false,
+      });
+
+      if (!this.isOperationStillValid(entry, opToken, epoch)) {
+        this.stopStreamTracksUnconditionally(candidateStream);
+        return {
+          ok: false,
+          canceled: true,
+          entry: this.entries.get(sourceId) ? this.toPublicEntry(entry) : null,
+          reason: 'Cambio de cámara cancelado por una operación más reciente.',
+          activeDeviceId: currentEffectiveId,
+        };
+      }
+
+      const videoTrack = candidateStream.getVideoTracks()[0];
+      if (!videoTrack) {
+        this.stopStreamTracksUnconditionally(candidateStream);
+        candidateStream = null;
+        throw new SourceManagerError(
+          'device-not-found',
+          'La cámara seleccionada no entregó ninguna pista de vídeo.'
+        );
+      }
+
+      const settings = videoTrack.getSettings?.() ?? null;
+      if (
+        requestedDeviceId !== 'default' &&
+        settings?.deviceId &&
+        settings.deviceId !== requestedDeviceId
+      ) {
+        this.stopStreamTracksUnconditionally(candidateStream);
+        candidateStream = null;
+        throw new SourceManagerError(
+          'overconstrained',
+          'El sistema devolvió una cámara distinta a la solicitada.'
+        );
+      }
+
+      const capabilities = videoTrack.getCapabilities?.() ?? null;
+      candidateVideoEl = this.createStreamVideoElementSafe(candidateStream);
+      if (candidateVideoEl && this.mediaElements.attachStreamToVideo) {
+        await this.mediaElements.attachStreamToVideo(candidateVideoEl, candidateStream);
+        if (!this.isOperationStillValid(entry, opToken, epoch)) {
+          this.cleanupVideoElement(candidateVideoEl);
+          this.stopStreamTracksUnconditionally(candidateStream);
+          return {
+            ok: false,
+            canceled: true,
+            entry: this.entries.get(sourceId) ? this.toPublicEntry(entry) : null,
+            reason: 'Cambio de cámara cancelado antes de activar la vista.',
+            activeDeviceId: currentEffectiveId,
+          };
+        }
+      }
+
+      // Commit transaccional: solo ahora liberamos la captura anterior
+      this.releaseActiveEntryBindingsForSwap(entry);
+
+      const resolvedDeviceId = settings?.deviceId?.trim() || requestedDeviceId;
+      const resolvedTrackLabel = videoTrack.label?.trim() || null;
+
+      entry.source = {
+        ...currentCameraDef,
+        deviceId: resolvedDeviceId,
+        deviceLabelHint:
+          options.deviceLabelHint?.trim() ||
+          resolvedTrackLabel ||
+          currentCameraDef.deviceLabelHint,
+        preferredWidth: nextWidth,
+        preferredHeight: nextHeight,
+        preferredFps: nextFps,
+      };
+      entry.resources.mediaStream = candidateStream;
+      entry.resources.videoElement = candidateVideoEl;
+      entry.details.sharedVideoFromSourceId = null;
+      entry.details.hasVideoTrack = true;
+      entry.details.hasAudioTrack = false;
+      entry.details.trackMuted = false;
+      entry.details.effectiveSettings = settings;
+      entry.details.capabilities = capabilities;
+      entry.details.activeTrackLabel = resolvedTrackLabel;
+      if (settings?.width && settings.width > 0) entry.state.intrinsicWidth = settings.width;
+      if (settings?.height && settings.height > 0) entry.state.intrinsicHeight = settings.height;
+      if (settings?.frameRate && settings.frameRate > 0) entry.state.activeFps = settings.frameRate;
+
+      this.registerTrackOwnership(entry, videoTrack, 'device-disconnected');
+      this.transitionState(entry, 'live', {
+        errorCode: null,
+        errorMessage: undefined,
+        disconnectionReason: 'none',
+      });
+
+      const snapshot = this.toPublicEntry(entry);
+      this.emit({
+        type: 'reconnected',
+        sourceId,
+        status: 'live',
+        entry: snapshot,
+      });
+
+      return {
+        ok: true,
+        entry: snapshot,
+        activeDeviceId: resolvedDeviceId,
+      };
+    } catch (err) {
+      if (candidateVideoEl) {
+        this.cleanupVideoElement(candidateVideoEl);
+      }
+      if (candidateStream) {
+        this.stopStreamTracksUnconditionally(candidateStream);
+      }
+
+      const classified =
+        err instanceof SourceManagerError
+          ? { code: err.code, message: err.message }
+          : classifyMediaError(err);
+
+      const stillHasLivePrev =
+        hadLiveStream &&
+        Boolean(entry.resources.mediaStream) &&
+        entry.ownedTracks.some((t) => t.kind === 'video' && t.readyState !== 'ended');
+
+      if (!stillHasLivePrev && this.isOperationStillValid(entry, opToken, epoch)) {
+        this.teardownEntryResources(entry, 'none', 'error', {
+          errorCode: classified.code,
+          errorMessage: classified.message,
+        });
+      }
+
+      return {
+        ok: false,
+        entry: this.entries.get(sourceId) ? this.toPublicEntry(entry) : null,
+        errorCode: classified.code,
+        reason: classified.message,
+        activeDeviceId: stillHasLivePrev ? currentEffectiveId : '',
+      };
+    }
   }
 
   pauseSource(sourceId: string): SourceRuntimeEntry | null {
@@ -1312,12 +1665,13 @@ export class SourceManager {
     }
 
     // Requisito obligatorio: cámara solicita ÚNICAMENTE vídeo (audio: false)
+    // Cuando se solicita un deviceId explícito, usar `exact` para no caer silenciosamente en otra cámara.
     const videoConstraints: MediaTrackConstraints = {
       width: { ideal: src.preferredWidth },
       height: { ideal: src.preferredHeight },
       frameRate: { ideal: src.preferredFps },
       ...(src.deviceId && src.deviceId !== 'default'
-        ? { deviceId: { ideal: src.deviceId } }
+        ? { deviceId: { exact: src.deviceId } }
         : {}),
     };
 
@@ -1342,6 +1696,18 @@ export class SourceManager {
     }
 
     const settings = videoTrack.getSettings?.() ?? null;
+    if (
+      src.deviceId &&
+      src.deviceId !== 'default' &&
+      settings?.deviceId &&
+      settings.deviceId !== src.deviceId
+    ) {
+      this.stopStreamTracksUnconditionally(stream);
+      throw new SourceManagerError(
+        'overconstrained',
+        'La cámara solicitada no coincide con el dispositivo entregado por el sistema.'
+      );
+    }
     const capabilities = videoTrack.getCapabilities?.() ?? null;
 
     const videoEl = this.createStreamVideoElementSafe(stream);
@@ -1360,6 +1726,7 @@ export class SourceManager {
     entry.details.hasAudioTrack = false;
     entry.details.effectiveSettings = settings;
     entry.details.capabilities = capabilities;
+    entry.details.activeTrackLabel = videoTrack.label?.trim() || null;
 
     // Nunca declarar resolución/FPS solicitados si getSettings() devuelve otros reales
     if (settings?.width && settings.width > 0) entry.state.intrinsicWidth = settings.width;
@@ -1467,6 +1834,7 @@ export class SourceManager {
     entry.details.hasVideoTrack = false;
     entry.details.hasAudioTrack = true;
     entry.details.effectiveSettings = settings;
+    entry.details.activeTrackLabel = audioTrack.label?.trim() || null;
     entry.state.intrinsicWidth = 0;
     entry.state.intrinsicHeight = 0;
 
@@ -1775,6 +2143,7 @@ export class SourceManager {
     targetEntry.details.hasAudioTrack = false;
     targetEntry.details.effectiveSettings = donorEntry.details.effectiveSettings;
     targetEntry.details.capabilities = donorEntry.details.capabilities;
+    targetEntry.details.activeTrackLabel = donorEntry.details.activeTrackLabel;
     targetEntry.state.intrinsicWidth = donorEntry.state.intrinsicWidth;
     targetEntry.state.intrinsicHeight = donorEntry.state.intrinsicHeight;
     targetEntry.state.activeFps = donorEntry.state.activeFps;
@@ -1932,6 +2301,46 @@ export class SourceManager {
         this.handleExternalTrackEnded(entry, 'device-disconnected');
       }
     }
+
+    this.emit({
+      type: 'devices-changed',
+      sourceId: '',
+      status: 'idle',
+      devices: devices.map((d) => ({ ...d })),
+    });
+  }
+
+  private releaseActiveEntryBindingsForSwap(entry: InternalEntry): void {
+    while (entry.cleanupCallbacks.length > 0) {
+      const cleanup = entry.cleanupCallbacks.pop();
+      try {
+        cleanup?.();
+      } catch {
+        // Ignorar errores de limpieza
+      }
+    }
+
+    for (const track of entry.ownedTracks) {
+      const owners = this.trackOwners.get(track);
+      if (owners) {
+        owners.delete(entry.source.id);
+        if (owners.size === 0) {
+          this.trackOwners.delete(track);
+          try {
+            track.stop();
+          } catch {
+            // Ignorar si ya estaba detenida
+          }
+        }
+      }
+    }
+    entry.ownedTracks = [];
+
+    if (entry.resources.videoElement) {
+      this.cleanupVideoElement(entry.resources.videoElement);
+      entry.resources.videoElement = null;
+    }
+    entry.resources.mediaStream = null;
   }
 
   private teardownEntryResources(
@@ -2011,6 +2420,7 @@ export class SourceManager {
     if (targetStatus === 'idle') {
       entry.details.effectiveSettings = null;
       entry.details.capabilities = null;
+      entry.details.activeTrackLabel = null;
       entry.state.activeFps = undefined;
     }
 

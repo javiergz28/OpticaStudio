@@ -987,3 +987,78 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - Respaldo rotado a Perfil-anterior único, anterior trasladado reversiblemente a Papelera.
 - Nueva incidencia: iPhone no aparece o no cambia en selector de cámara. system_profiler SPCameraDataType detecta FaceTime HD e iPhone. App.refreshDevices solo se ejecuta puntualmente; falta escucha devicechange en App y refresco fiable tras permiso Studio. CameraViewport.onSelectVideoDevice llama a startCameraStream Legacy incluso en Studio; SidebarControls cambia selectedVideoId pero no la fuente real en Studio. No se ha probado aún getUserMedia del iPhone en Electron real; no atribuir toda la incidencia a un único motivo.
 - CP-P03-B1 correctivo antes de C: descubrimiento de cámaras reales, selección y reemplazo seguro de fuente camera en Studio, preservación de escenas/identidad/audio, actualización al conectar/desconectar, verificación física Mac/iPhone. Revisar compatibilidad nativa Continuity Camera y necesidad de NSCameraUseContinuityCameraDeviceType sin cambiar permisos indiscriminadamente. Sin rediseño ni implementación C.
+
+---
+
+## 17. `CP-P03-B1` — Correctivo de descubrimiento, selección y cambio seguro de cámaras (2026-11-30)
+
+### 17.1 Diagnóstico de código y auditoría de empaquetado Electron/macOS (solo lectura)
+
+- **Causas raíz confirmadas en aplicación React/Studio Engine:**
+  1. `App.refreshDevices()` se invocaba solo de forma puntual, sin listener `devicechange` activo ni refresco automático tras la concesión de permisos en Studio Engine, dejando desactualizado el catálogo cuando se conectaba/desconectaba un dispositivo (p. ej. iPhone vía Continuity Camera o cámara USB).
+  2. `CameraViewport.onSelectVideoDevice` llamaba al flujo Legacy `startCameraStream(id)` incluso con Studio Engine activo, ignorando la fuente `camera` del proyecto y arriesgando capturas duplicadas o pérdida de coherencia con la escena.
+  3. `SidebarControls` solo modificaba `selectedVideoId` en el estado UI de Legacy sin disparar un cambio transaccional sobre la fuente real del motor en Studio.
+  4. El estado visual de cámara en `TopBar`, barra inferior de `CameraViewport` y `SidebarControls` no reflejaba de forma unificada el `deviceId` y `track.label` efectivos de la fuente `camera` seleccionada o primaria en Studio.
+  5. En `ProgramCompositor.syncSourcesAndRuntime` y `StudioCoordinator`, la desconexión transitoria (`videoElement: null`) no debe borrar `lastAvailableFrames` cuando la política es `last-frame`, mientras que el reemplazo efectivo de cámara (`reconnected` o cambio a un nuevo `videoElement` real) sí debe purgar por completo `lastAvailableFrames` y `processedSurfaces` para no arrastrar fotogramas de la cámara anterior.
+- **Auditoría de empaquetado y permisos macOS (verificación de solo lectura sin modificar archivos protegidos):**
+  - `electron-builder.yml` (`mac.extendInfo`) declara actualmente `CFBundleDisplayName`, `NSCameraUsageDescription`, `NSMicrophoneUsageDescription` y `NSScreenCaptureUsageDescription`, **sin** incluir la clave `NSCameraUseContinuityCameraDeviceType`.
+  - `build-resources/entitlements.mac.plist` mantiene habilitados `com.apple.security.device.camera` y `com.apple.security.device.audio-input`.
+  - `electron/main.ts` solicita acceso vía `systemPreferences.askForMediaAccess` para `'camera'` y `'microphone'` sin filtrar dispositivos en el proceso principal.
+  - **Pendiente de comprobación física en macOS + Electron ARM64:** verificar en DevTools del paquete real si Chromium/Electron enumera el iPhone Continuity en `navigator.mediaDevices.enumerateDevices()` con la configuración actual de `Info.plist` o si requiere añadir `NSCameraUseContinuityCameraDeviceType = true` en un ajuste específico de empaquetado. Por alcance de este checkpoint no se alteraron `electron-builder.yml`, `entitlements.mac.plist`, `electron/main.ts` ni los scripts/iconos.
+
+### 17.2 Implementación técnica (`CP-P03-B1`)
+
+1. **Catálogo real, secuenciador anti-carreras y resolución de objetivo Studio (`src/engine/deviceCatalog.ts`):**
+   - `normalizeDeviceCatalog`: deduplica por `deviceId` (solo dispositivos reales enumerados por `mediaDevices`, sin nombres inventados ni entradas sintéticas; asigna `Cámara N` / `Micrófono N` únicamente cuando el navegador devuelve `label` vacío previo al permiso).
+   - `DeviceRefreshSequencer`: descarta resultados de `enumerateDevices()` obsoletos ante ráfagas de `devicechange` o refrescos simultáneos al abrir selectores.
+   - `resolveStudioCameraTarget` y `resolveEffectiveStudioCameraState`: determinan la fuente `camera` objetivo en Studio (priorizando capa seleccionada si es `camera`, luego otra `camera` en escena activa y finalmente la primera `camera` del proyecto) y derivan `deviceId`, `label` real (`activeTrackLabel` / dispositivo real coincidente), estado (`idle | starting | live | error`) y error real a partir del runtime.
+2. **Adquisición exacta, cambio transaccional y eventos de dispositivos en `SourceManager` (`src/engine/sourceManager.ts`):**
+   - Nuevo evento `'devices-changed'` emitido tras enumeración/solicitud de permiso o cambios de catálogo.
+   - `acquireCameraStream` valida `deviceId` con constraint `{ exact: deviceId }` cuando se solicita dispositivo específico; si `getSettings().deviceId` no coincide (y existe mismatch real), rechaza y detiene las pistas candidatas sin sustituir la cámara activa.
+   - Nuevo método `switchCameraDevice(sourceId, options)`: bloquea si la operación no aplica (o si hay grabación en coordinador), adquiere primero el nuevo stream con rollback íntegro de la fuente previa ante error/cancelación, actualiza `deviceId`/`preferredFps`/`label` efectivos (`activeTrackLabel` y `effectiveSettings`), conserva `sourceId`, `consumerIds`, `referenceCount` y capas asociadas, detiene las pistas anteriores únicamente tras confirmar el nuevo stream y emite `'reconnected'`.
+3. **Coordinación, cachés e invalidación segura (`src/engine/studioCoordinator.ts`, `src/engine/programCompositor.ts`, `src/hooks/useStudioEngine.ts`):**
+   - `StudioCoordinator.switchCameraSourceDevice(sourceId, deviceId, labelHint)` bloquea con motivo explícito cuando `recordingLocked === true`, ejecuta el swap transaccional en `SourceManager`, re-sincroniza `ProgramCompositor` preservando `ProgramCanvas`, escena, capas, transformaciones, filtros, overrides y fuentes de audio, y deja que la suscripción de `reconnected` emita una única invalidación `source-stream-changed` hacia contextos de procesamiento e invalidación completa de `lastAvailableFrames`/`processedSurfaces` para el nuevo stream.
+   - En `ProgramCompositor.invalidateSourceFrameCache(sourceId, { preserveLastAvailableFrame })`, las desconexiones transitorias conservan `lastAvailableFrames` para la política `last-frame`, mientras que una reconexión o cambio de cámara purga tanto `processedSurfaces` como `lastAvailableFrames`.
+   - `StudioCoordinator.subscribeDevicesChanged` y `diagnosticsSnapshot` (`activeDeviceId`, `activeTrackLabel`) propagan cambios y estado efectivo al hook `useStudioEngine`.
+4. **Integración completa en UI y modo Legacy transaccional (`src/App.tsx`, `src/components/CameraViewport.tsx`, `src/components/SidebarControls.tsx`, `src/components/LeftStudioPanel.tsx`):**
+   - `App.tsx`: reemplaza `'FaceTime HD'` inicial por `'Sin cámara'`; agrega escucha global `navigator.mediaDevices` (`devicechange`) + suscripción `studioEngine.subscribeDevicesChanged` con limpieza segura al desmontar y secuenciador `DeviceRefreshSequencer`; implementa `handleSelectVideoDevice` (bloqueo durante grabación, enrutamiento a `studioEngine.switchCameraSourceDevice` en modo Studio sin disparar `startCameraStream` Legacy, refresco tras cambio/permiso y feedback con etiqueta real); hace transaccional `startCameraStream` en Legacy (captura nueva primero, conserva la anterior en fallo/rollback, detiene pistas previas solo tras `play()`).
+   - `CameraViewport.tsx`: selector en barra inferior con refresco al abrir, botón explícito **Actualizar cámaras conectadas** (`RefreshCw`), indicación visual de cámara activa real y respeto de `isRecording` / estado deshabilitado honesto si no existe `camera` disponible.
+   - `SidebarControls.tsx`: en **Estudio → Óptica → Cámara física**, añade botón **Actualizar lista de cámaras**, refresco al enfocar el selector, soporte directo de cambio transaccional en Studio y filtro actualizado para **Doble Cámara Simultánea**.
+   - `LeftStudioPanel.tsx`: en **+ Añadir fuente real a la escena → Cámara / Micrófono**, escucha `devicechange` y añade botón **Actualizar** para detectar el iPhone recién conectado antes de añadir una segunda capa de cámara simultánea.
+
+### 17.3 Archivos modificados y verificación (`CP-P03-B1`)
+
+- **Creados/Modificados:** `src/engine/deviceCatalog.ts`, `src/engine/sourceManager.ts`, `src/engine/programCompositor.ts`, `src/engine/studioCoordinator.ts`, `src/hooks/useStudioEngine.ts`, `src/App.tsx`, `src/components/CameraViewport.tsx`, `src/components/SidebarControls.tsx`, `src/components/LeftStudioPanel.tsx`, `tests/deviceCatalog.test.ts`, `tests/sourceManager.test.ts`, `tests/studioIntegration.test.ts`, `PROJECT-MASTER.md`.
+- **Verificación ejecutada en entorno Linux (sandbox):**
+  - `npm test` (`tsx --test tests/*.test.ts`): **140/140 pruebas superadas** (`131` base de `CP-P03-B` + `4` pruebas en `tests/deviceCatalog.test.ts` + `3` pruebas en `tests/sourceManager.test.ts` de constraints `{ exact }`, rollback transaccional y evento `devices-changed` + `2` pruebas en `tests/studioIntegration.test.ts` de cambio seguro a iPhone Continuity en `StudioCoordinator`, preservación de `ProgramCanvas`/capas/audio, rollback, bloqueo durante grabación y segunda cámara simultánea).
+  - `npm run lint` (`tsc --noEmit && tsc -p electron/tsconfig.json --noEmit`): **0 errores**.
+  - `npm run build` y `node scripts/build-electron.mjs`: compilación Web (`dist/`) y Electron (`dist-electron/`) correcta.
+  - Archivos protegidos sin cambios (`package-lock.json` SHA-256 `4a18b3173af07dc1347e0ae89defc004537465e6b50fe07574a16e0e16807bb0`, `build-resources/icon.icns` `1d44fdcc29cd031a91e4ca5cc86e4a350a9661d08393528ce0c3dd232e60ec73`, `build-resources/icon.png` `9d7b65e01da51627706a8ba76203df569b8859db4f281b496e81374299517b1b`, `electron-builder.yml`, `build-resources/entitlements.mac.plist`, `electron/main.ts`, `package.json`).
+- **Limitaciones honestas del entorno:**
+  - En este contenedor Linux no existen cámaras físicas AVFoundation, hardware Continuity Camera (iPhone) ni GPU Metal/ANGLE real; las pruebas automatizadas verifican la lógica del motor con streams y descriptores simulados. La enumeración real del iPhone dentro de Chromium/Electron en macOS ARM64 requiere validación física.
+  - Siguen sin iniciarse `CP-P03-C..E`, `CP-P04` ni `CP-P05`.
+
+### 17.4 Checklist de Aceptación Física macOS ARM64 + iPhone (`CP-P03-B1`)
+
+1. **Verificación técnica previa en Mac DEV (`~/Documents/GitHub/OpticaStudio-DEV-SHARED`)**
+   - Ruta: Terminal antes de instalar: `npm test && npm run lint && npm run desktop:build`.
+   - Resultado esperado: **140/140** pruebas superadas, `0` errores TypeScript y compilación ARM64 sin cambios en firmas/iconos protegidos.
+2. **Comprobación de enumeración real de Chromium/Electron vs `system_profiler SPCameraDataType`**
+   - Ruta: Con el iPhone desbloqueado/conectado por Continuity Camera (y visible en `system_profiler SPCameraDataType`), abrir la aplicación compilada en `/Applications/Optica Studio.app`, conceder permiso de cámara y consultar en DevTools `await navigator.mediaDevices.enumerateDevices()`.
+   - Resultado esperado: verificar si aparecen tanto `FaceTime HD Camera` como `iPhone Camera` en `videoinput` con `deviceId` distintos. *(Si Chromium no enumera `iPhone Camera` pese a mostrarse en `system_profiler`, queda confirmado que el motivo es la ausencia de `NSCameraUseContinuityCameraDeviceType` en `electron-builder.yml`, a resolver en parche de empaquetado antes de continuar con `C`.)*
+3. **Cambio de cámara desde barra inferior del visor en modo Studio**
+   - Ruta: Barra superior **Estudio** → barra inferior de `CameraViewport` → pulsar botón **Actualizar cámaras conectadas** → abrir el desplegable de cámara activa → seleccionar cámara del iPhone y luego volver a `FaceTime HD Camera`.
+   - Resultado esperado: aparece el listado real actualizado; la imagen cambia a la cámara elegida conservando escenas, capas, filtros, recorte IA, nivel de audio y el mismo `ProgramCanvas` sin abrir flujo Legacy ni dejar dos capturas activas de la cámara anterior.
+4. **Cambio desde Inspector lateral y reflejo unificado**
+   - Ruta: Panel derecho **Estudio → Óptica → Cámara física** → pulsar **Actualizar lista de cámaras** → cambiar de cámara en el selector.
+   - Resultado esperado: la barra inferior del visor y **Cámara física** muestran el mismo dispositivo real activo; la vista y los overrides de capa se mantienen intactos.
+5. **Detección automática al conectar o desconectar el iPhone en caliente (`devicechange`)**
+   - Ruta: Con **Estudio** abierto (y también probando con el popover **Capas/Fuentes → + Añadir fuente al estudio → Cámara** abierto), conectar/despertar el iPhone y luego desconectarlo o apagar Continuity Camera.
+   - Resultado esperado: la lista se actualiza automáticamente sin reiniciar la app (y el botón **Actualizar** responde manualmente en cualquier momento). Si se desconecta una cámara activa sin alternativa, se muestra estado honesto sin nombres ficticios.
+6. **Bloqueo seguro durante grabación activa**
+   - Ruta: Iniciar una grabación breve en **Grabación → Iniciar grabación** e intentar cambiar la cámara física desde el selector inferior o **Óptica → Cámara física**.
+   - Resultado esperado: el cambio se bloquea limpiamente con aviso informativo sin corromper la grabación en curso ni alterar el dispositivo grabado.
+7. **Segunda cámara simultánea en escena (FaceTime + iPhone)**
+   - Ruta: Panel izquierdo **Fuentes / Capas → + Añadir fuente al estudio → Cámara** → elegir `iPhone` → **Añadir a la escena**.
+   - Resultado esperado: ambas cámaras conviven en la misma escena sin interferirse ni reiniciar la cámara principal, y `switchCameraSourceDevice` sobre la capa seleccionada solo reemplaza esa capa.
+

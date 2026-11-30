@@ -43,6 +43,11 @@ import {
   isVisualSourceEditable,
   type AdaptableSceneLayoutId,
 } from '../engine/layerEditor';
+import {
+  DeviceRefreshSequencer,
+  normalizeDeviceCatalog,
+} from '../engine/deviceCatalog';
+import type { MediaDeviceDescriptor } from '../engine/sourceManager';
 import type { SceneLayer, StudioSource, StudioSourceKind } from '../types/studio';
 import type { StudioEnginePanelProps } from './SidebarControls';
 import {
@@ -269,10 +274,10 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
   const [addSourceOpen, setAddSourceOpen] = useState(false);
   const addSourceBtnRef = useRef<HTMLButtonElement | null>(null);
   const [pickerKind, setPickerKind] = useState<PickerSourceKind>('camera');
-  const [devices, setDevices] = useState<
-    Array<{ deviceId: string; kind: string; label: string }>
-  >([]);
+  const [devices, setDevices] = useState<MediaDeviceDescriptor[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesPermPending, setDevicesPermPending] = useState(false);
+  const devicesSeqRef = useRef(new DeviceRefreshSequencer());
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [includeDisplayAudio, setIncludeDisplayAudio] = useState(false);
   const [textValue, setTextValue] = useState('Título en vivo');
@@ -314,34 +319,72 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
     setEditingLayerId(null);
   }, [activeScene?.id]);
 
-  // Enumerar dispositivos reales cuando se abre Añadir fuente en cámara/micrófono
+  const refreshPopoverDevices = React.useCallback(async () => {
+    const enumerateFn = studioEnginePanel?.onEnumerateDevices
+      ? studioEnginePanel.onEnumerateDevices
+      : typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices
+        ? async () =>
+            (await navigator.mediaDevices.enumerateDevices()).map((d) => ({
+              deviceId: d.deviceId,
+              kind: d.kind,
+              label: d.label,
+              groupId: d.groupId,
+            }))
+        : null;
+    if (!enumerateFn) return;
+
+    const seq = devicesSeqRef.current.nextToken();
+    setDevicesLoading(true);
+    try {
+      const rawList = await enumerateFn();
+      if (!devicesSeqRef.current.isLatest(seq)) return;
+      const catalog = normalizeDeviceCatalog(rawList);
+      const nextList =
+        pickerKind === 'camera' ? catalog.videoDevices : catalog.audioDevices;
+      setDevices([...catalog.videoDevices, ...catalog.audioDevices]);
+      setDevicesPermPending(
+        pickerKind === 'camera'
+          ? catalog.videoPermissionsPending
+          : catalog.audioPermissionsPending
+      );
+      setSelectedDeviceId((prev) =>
+        nextList.some((d) => d.deviceId === prev)
+          ? prev
+          : nextList[0]?.deviceId ?? ''
+      );
+    } finally {
+      if (devicesSeqRef.current.isLatest(seq)) {
+        setDevicesLoading(false);
+      }
+    }
+  }, [pickerKind, studioEnginePanel]);
+
+  // Enumerar dispositivos reales y escuchar devicechange cuando se abre Añadir fuente en cámara/micrófono
   useEffect(() => {
-    if (!addSourceOpen || !studioEnginePanel?.onEnumerateDevices) return;
+    if (!addSourceOpen) {
+      devicesSeqRef.current.invalidate();
+      return;
+    }
     if (pickerKind !== 'camera' && pickerKind !== 'microphone') return;
 
-    let cancelled = false;
-    setDevicesLoading(true);
-    void studioEnginePanel
-      .onEnumerateDevices()
-      .then((list) => {
-        if (cancelled) return;
-        setDevices(list);
-        const desiredKind = pickerKind === 'camera' ? 'videoinput' : 'audioinput';
-        const filtered = list.filter((d) => d.kind === desiredKind);
-        setSelectedDeviceId((prev) =>
-          filtered.some((d) => d.deviceId === prev)
-            ? prev
-            : filtered[0]?.deviceId ?? ''
-        );
-      })
-      .finally(() => {
-        if (!cancelled) setDevicesLoading(false);
-      });
+    void refreshPopoverDevices();
+
+    const unsubCoord = studioEnginePanel?.onSubscribeDevicesChanged?.(() => {
+      void refreshPopoverDevices();
+    });
+    const mediaDevices =
+      typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const onNativeDeviceChange = () => {
+      void refreshPopoverDevices();
+    };
+    mediaDevices?.addEventListener?.('devicechange', onNativeDeviceChange);
 
     return () => {
-      cancelled = true;
+      devicesSeqRef.current.invalidate();
+      unsubCoord?.();
+      mediaDevices?.removeEventListener?.('devicechange', onNativeDeviceChange);
     };
-  }, [addSourceOpen, pickerKind, studioEnginePanel]);
+  }, [addSourceOpen, pickerKind, refreshPopoverDevices, studioEnginePanel]);
 
   const layersDescending = useMemo(() => {
     if (!activeScene) return [];
@@ -723,15 +766,35 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
         <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2.5">
           {(pickerKind === 'camera' || pickerKind === 'microphone') && (
             <>
-              <div className="text-[11px] text-[var(--text-tertiary)]">
-                {devicesLoading
-                  ? 'Consultando dispositivos reales del sistema...'
-                  : filteredDevices.length > 0
-                    ? `Dispositivos reales detectados (${filteredDevices.length})`
-                    : pickerKind === 'camera'
-                      ? 'No se detectaron cámaras reales conectadas o falta permiso.'
-                      : 'No se detectaron micrófonos reales conectados o falta permiso.'}
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-tertiary)]">
+                <span className="truncate">
+                  {devicesLoading
+                    ? 'Consultando dispositivos reales...'
+                    : filteredDevices.length > 0
+                      ? `Dispositivos detectados (${filteredDevices.length})`
+                      : devicesPermPending
+                        ? 'Permiso pendiente del sistema'
+                        : pickerKind === 'camera'
+                          ? 'Sin cámaras detectadas'
+                          : 'Sin micrófonos detectados'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void refreshPopoverDevices()}
+                  disabled={devicesLoading}
+                  title="Actualizar lista de dispositivos"
+                  aria-label="Actualizar dispositivos"
+                  className="inline-flex items-center gap-1 text-[var(--accent-blue)] hover:underline shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className={`w-2.5 h-2.5 ${devicesLoading ? 'animate-spin' : ''}`} />
+                  <span>Actualizar</span>
+                </button>
               </div>
+              {pickerKind === 'camera' && (
+                <p className="text-[10px] text-[var(--text-tertiary)] leading-snug">
+                  Añade una nueva capa de cámara simultánea (p. ej. iPhone Continuity o USB). Para cambiar la cámara de la capa actual, usa el selector de la barra o Inspector.
+                </p>
+              )}
               {filteredDevices.length > 0 && (
                 <select
                   aria-label={
@@ -777,7 +840,11 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                   }
                 }}
               >
-                {pickerKind === 'camera' ? 'Conectar cámara' : 'Conectar micrófono'}
+                {pickerKind === 'camera'
+                  ? filteredDevices.length > 0
+                    ? 'Añadir cámara como capa'
+                    : 'Solicitar permiso y conectar cámara'
+                  : 'Conectar micrófono'}
               </GlassButton>
             </>
           )}
@@ -1361,8 +1428,23 @@ export const LeftStudioPanel: React.FC<LeftStudioPanelProps> = ({
                           </div>
                         </div>
                         <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-tertiary)]">
-                          <span className="truncate">
+                          <span
+                            className="truncate"
+                            title={src.errorMessage || src.activeTrackLabel || undefined}
+                          >
                             {getSourceKindLabel(src.kind)}
+                            {(src.activeTrackLabel ||
+                              (projSource && 'deviceLabelHint' in projSource
+                                ? projSource.deviceLabelHint
+                                : undefined)) &&
+                            (src.kind === 'camera' || src.kind === 'microphone')
+                              ? ` · ${
+                                  src.activeTrackLabel ||
+                                  (projSource && 'deviceLabelHint' in projSource
+                                    ? projSource.deviceLabelHint
+                                    : '')
+                                }`
+                              : ''}
                             {src.status === 'live' && resInfo
                               ? ` · ${resInfo.width}×${resInfo.height}`
                               : ''}{' '}

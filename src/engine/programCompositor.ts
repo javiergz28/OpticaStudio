@@ -2711,8 +2711,39 @@ export class ProgramCompositor {
     // Registrar callback ligero de fotogramas nuevos en elementos de vídeo activos
     for (const [sourceId, entry] of this.runtimeEntries.entries()) {
       const videoEl = entry.resources.videoElement;
+      const prevTracker = this.videoFrameTrackers.get(sourceId);
       if (videoEl) {
+        if (prevTracker && prevTracker.videoEl !== videoEl) {
+          this.invalidateSourceFrameCache(sourceId);
+        }
         this.ensureVideoFrameTracker(sourceId, videoEl);
+      } else if (prevTracker && prevTracker.videoEl !== null) {
+        prevTracker.cancelCallback?.();
+        this.videoFrameTrackers.set(sourceId, { videoEl: null, frameSeq: 0 });
+        this.invalidateSourceFrameCache(sourceId, { preserveLastAvailableFrame: true });
+      }
+    }
+  }
+
+  invalidateSourceFrameCache(
+    sourceId: string,
+    options?: { preserveLastAvailableFrame?: boolean }
+  ): void {
+    const preserveLast = Boolean(options?.preserveLastAvailableFrame);
+    if (!preserveLast) {
+      this.lastAvailableFrames.delete(sourceId);
+    }
+    this.processedSurfaces.delete(sourceId);
+    const scenes = [this.activeScene, this.outgoingScene];
+    for (const scene of scenes) {
+      if (!scene) continue;
+      for (const layer of scene.layers) {
+        if (layer.sourceId === sourceId) {
+          if (!preserveLast) {
+            this.lastAvailableFrames.delete(layer.id);
+          }
+          this.processedSurfaces.delete(layer.id);
+        }
       }
     }
   }

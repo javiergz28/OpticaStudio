@@ -43,6 +43,7 @@ import type {
   VisualEffectId,
 } from '../types/camera';
 import { renderFocusPeakingOverlay } from '../utils/canvasProcessor';
+import type { MediaDeviceDescriptor } from '../engine/sourceManager';
 import type {
   LayerTransform,
   StudioScene,
@@ -124,9 +125,12 @@ interface CameraViewportProps {
   sensorSize: { w: number; h: number };
   cameraStatus: 'idle' | 'live' | 'error';
   cameraLabel: string;
-  videoDevices: MediaDeviceInfo[];
+  videoDevices: MediaDeviceDescriptor[];
   selectedVideoId: string;
   onSelectVideoDevice: (id: string) => void;
+  onRefreshDevices?: () => void;
+  cameraErrorMsg?: string | null;
+  onRetryCamera?: () => void;
   rotation: RotationDeg;
   onRotate90: () => void;
   mirror: boolean;
@@ -203,6 +207,9 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
   videoDevices,
   selectedVideoId,
   onSelectVideoDevice,
+  onRefreshDevices,
+  cameraErrorMsg,
+  onRetryCamera,
   rotation,
   onRotate90,
   mirror,
@@ -1278,15 +1285,35 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
       {!cinemaMode && (
         <div className="studio-chrome-bar border-t border-[var(--border-hairline)] min-h-[48px] px-3 py-1.5 flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar">
           {/* Fuente activa, resolución y vúmetro (visible desde >=760px de escenario) */}
-          <div className="stage-meta-group items-center gap-2 min-w-0 shrink">
-            {cameraStatus === 'live' && videoDevices.length > 0 ? (
+          <div className="stage-meta-group items-center gap-1.5 min-w-0 shrink">
+            {videoDevices.length > 0 ? (
               <select
-                value={selectedVideoId}
-                onChange={(e) => onSelectVideoDevice(e.target.value)}
-                title={`Cámara activa: ${cameraLabel}`}
+                value={
+                  videoDevices.some((d) => d.deviceId === selectedVideoId)
+                    ? selectedVideoId
+                    : ''
+                }
+                disabled={isRecording}
+                onMouseDown={() => onRefreshDevices?.()}
+                onFocus={() => onRefreshDevices?.()}
+                onChange={(e) => {
+                  if (e.target.value) onSelectVideoDevice(e.target.value);
+                }}
+                title={
+                  isRecording
+                    ? 'Cambio de cámara bloqueado durante grabación activa'
+                    : `Cámara activa: ${cameraLabel}`
+                }
                 aria-label="Seleccionar cámara activa"
-                className="liquid-input rounded-full px-2.5 py-1 text-[11px] max-w-[148px] truncate cursor-pointer"
+                className={`liquid-input rounded-full px-2.5 py-1 text-[11px] max-w-[148px] truncate ${
+                  isRecording ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                }`}
               >
+                {!videoDevices.some((d) => d.deviceId === selectedVideoId) && (
+                  <option value="" disabled>
+                    {cameraStatus === 'live' ? cameraLabel : 'Seleccionar cámara...'}
+                  </option>
+                )}
                 {videoDevices.map((d, idx) => (
                   <option key={d.deviceId || idx} value={d.deviceId}>
                     {d.label || `Cámara ${idx + 1}`}
@@ -1296,10 +1323,39 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
             ) : (
               <span
                 className="text-[11px] font-medium text-[var(--text-secondary)] truncate max-w-[140px]"
-                title={cameraLabel}
+                title={cameraErrorMsg || cameraLabel}
               >
-                {cameraStatus === 'live' ? cameraLabel : 'Sin cámara'}
+                {cameraStatus === 'live'
+                  ? cameraLabel
+                  : cameraStatus === 'error'
+                    ? 'Cámara no disponible'
+                    : 'Sin cámaras'}
               </span>
+            )}
+            {onRefreshDevices && (
+              <button
+                type="button"
+                disabled={isRecording}
+                onClick={() => onRefreshDevices()}
+                title="Actualizar cámaras conectadas"
+                aria-label="Actualizar cámaras conectadas"
+                className={`glass-focus-ring p-1 rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--studio-surface-subtle)] transition-colors shrink-0 ${
+                  isRecording ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'
+                }`}
+              >
+                <RefreshCw className="w-3 h-3" />
+              </button>
+            )}
+            {cameraStatus !== 'live' && onRetryCamera && (
+              <button
+                type="button"
+                disabled={isRecording}
+                onClick={() => onRetryCamera()}
+                title={cameraErrorMsg || 'Reintentar conexión de cámara'}
+                className="text-[11px] text-[var(--accent-blue)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Reintentar
+              </button>
             )}
 
             <span

@@ -25,6 +25,7 @@ import {
   type ProcessingInvalidationEvent,
   type RemoveSourceResult,
   type StudioDiagnosticsSnapshot,
+  type SwitchCameraSourceResult,
 } from '../engine/studioCoordinator';
 import type { AdaptableSceneLayoutId } from '../engine/layerEditor';
 import type { AspectRatioId, ResolutionPresetId } from '../types/camera';
@@ -101,6 +102,9 @@ export interface UseStudioEngineResult {
   subscribeProcessingInvalidation: (
     listener: (event: ProcessingInvalidationEvent) => void
   ) => () => void;
+  subscribeDevicesChanged: (
+    listener: (devices: MediaDeviceDescriptor[]) => void
+  ) => () => void;
 
   activateStudioMode: (handoff?: LegacyStreamHandoff) => Promise<ModeSwitchResult>;
   deactivateStudioMode: () => ModeSwitchResult;
@@ -114,6 +118,11 @@ export interface UseStudioEngineResult {
   ) => Promise<StudioScene | null>;
   authorizeDisplaySource: (sourceId?: string) => Promise<SourceRuntimeEntry | null>;
   reconnectSource: (sourceId: string, force?: boolean) => Promise<SourceRuntimeEntry | null>;
+  switchCameraSourceDevice: (
+    sourceId: string,
+    deviceId: string,
+    deviceLabelHint?: string
+  ) => Promise<SwitchCameraSourceResult>;
   setResolutionProfile: (
     resolutionPreset: ResolutionPresetId,
     aspectRatio: AspectRatioId,
@@ -444,6 +453,14 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     [ensureCoordinator]
   );
 
+  const subscribeDevicesChanged = useCallback(
+    (listener: (devices: MediaDeviceDescriptor[]) => void): (() => void) => {
+      const coord = ensureCoordinator();
+      return coord.subscribeDevicesChanged(listener);
+    },
+    [ensureCoordinator]
+  );
+
   const activateStudioMode = useCallback(
     async (handoff?: LegacyStreamHandoff): Promise<ModeSwitchResult> => {
       const coord = ensureCoordinator();
@@ -499,6 +516,18 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     async (sourceId: string, force = false): Promise<SourceRuntimeEntry | null> => {
       const coord = ensureCoordinator();
       return coord.reconnectSource(sourceId, force);
+    },
+    [ensureCoordinator]
+  );
+
+  const switchCameraSourceDevice = useCallback(
+    async (
+      sourceId: string,
+      deviceId: string,
+      deviceLabelHint?: string
+    ): Promise<SwitchCameraSourceResult> => {
+      const coord = ensureCoordinator();
+      return coord.switchCameraSourceDevice(sourceId, deviceId, deviceLabelHint);
     },
     [ensureCoordinator]
   );
@@ -868,6 +897,7 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
 
     registerFrameRenderedListener,
     subscribeProcessingInvalidation,
+    subscribeDevicesChanged,
 
     activateStudioMode,
     deactivateStudioMode,
@@ -875,6 +905,7 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     activatePresetScene,
     authorizeDisplaySource,
     reconnectSource,
+    switchCameraSourceDevice,
     setResolutionProfile,
     setBackendPreference,
     recoverLostContextWithCanvas2d,

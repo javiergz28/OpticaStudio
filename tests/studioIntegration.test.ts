@@ -2086,3 +2086,236 @@ test('CP-P02-C3-R2: múltiples pantallas y ventanas simultáneas, renombrado, re
 
   coord.dispose();
 });
+
+test('CP-P03-B1 [1]: switchCameraSourceDevice cambia a Continuity Camera (iPhone), preserva escena/capas/audio/ProgramCanvas, invalida cachés y hace rollback si falla', async () => {
+  const { ProcessingContextRegistry } = await import('../src/engine/processingContext');
+  const h = createHarness();
+  const deviceCatalog: MediaDeviceDescriptor[] = [
+    { deviceId: 'facetime-hd', kind: 'videoinput', label: 'FaceTime HD Camera' },
+    { deviceId: 'iphone-continuity', kind: 'videoinput', label: 'iPhone de Javier (Continuity)' },
+    { deviceId: 'macbook-mic', kind: 'audioinput', label: 'MacBook Pro Mic' },
+  ];
+
+  let failIphone = false;
+  h.mediaDevices.enumerateDevices = async () => deviceCatalog;
+  h.mediaDevices.getUserMedia = async (constraints) => {
+    const tracks: IntegrationMockTrack[] = [];
+    if (constraints?.video) {
+      const videoC = constraints.video as MediaTrackConstraints;
+      const reqId =
+        typeof videoC.deviceId === 'object' && videoC.deviceId && 'exact' in videoC.deviceId
+          ? String(videoC.deviceId.exact)
+          : 'facetime-hd';
+      if (reqId === 'iphone-continuity' && failIphone) {
+        const err = new Error('Continuity camera offline');
+        err.name = 'NotReadableError';
+        throw err;
+      }
+      const label =
+        reqId === 'iphone-continuity' ? 'iPhone de Javier (Continuity)' : 'FaceTime HD Camera';
+      const t = new IntegrationMockTrack({
+        id: `cam-${reqId}-${h.createdTracks.length}`,
+        kind: 'video',
+        label,
+        settings: { deviceId: reqId, width: 1920, height: 1080, frameRate: 30 },
+      });
+      h.createdTracks.push(t);
+      tracks.push(t);
+    }
+    if (constraints?.audio) {
+      const a = new IntegrationMockTrack({
+        id: `mic-${h.createdTracks.length}`,
+        kind: 'audio',
+        label: 'MacBook Pro Mic',
+        settings: { deviceId: 'macbook-mic', sampleRate: 48000, channelCount: 1 },
+      });
+      h.createdTracks.push(a);
+      tracks.push(a);
+    }
+    return new IntegrationMockStream(`gum-${h.createdTracks.length}`, tracks);
+  };
+
+  const coord = new StudioCoordinator({
+    initialMode: 'studio',
+    storageAdapter: h.storageAdapter,
+    sourceManagerOptions: { mediaDevices: h.mediaDevices, mediaElements: h.mediaElements },
+    surfaceFactory: h.surfaces.factory,
+    scheduler: h.scheduler,
+    now: h.now,
+  });
+  await coord.mount();
+
+  const surfaceBefore = coord.getProgramSurface();
+  const activeScene = coord.getActiveScene()!;
+  const camSource = coord.getProject().sources.find((s) => s.kind === 'camera')!;
+  const micSource = coord.getProject().sources.find((s) => s.kind === 'microphone')!;
+  const camLayer = activeScene.layers.find((l) => l.sourceId === camSource.id)!;
+  const micTrack = coord.sourceManager
+    .getEntry(micSource.id)
+    ?.resources.mediaStream?.getAudioTracks()[0] as unknown as IntegrationMockTrack;
+  assert.ok(micTrack);
+
+  // Personalizar transform, estilo y filtros antes del cambio de hardware
+  coord.updateSceneLayerTransform(activeScene.id, camLayer.id, { x: 0.12, y: 0.14, width: 0.42 });
+  coord.updateSceneLayerStyle(activeScene.id, camLayer.id, {
+    maskShape: 'squircle',
+    borderEnabled: true,
+    borderWidthPx: 4,
+  });
+  coord.updateSourceSharedProcessing(camSource.id, { filterId: 'cine-2383' });
+
+  const registry = new ProcessingContextRegistry();
+  const invalidatedSources: string[] = [];
+  const unsubInv = coord.subscribeProcessingInvalidation((ev) => {
+    if (ev.type === 'source-stream-changed') {
+      invalidatedSources.push(ev.sourceId);
+      registry.invalidateSource(ev.sourceId);
+    }
+  });
+  const ctxBefore = registry.getOrCreateContext(`source:${camSource.id}`, { sourceId: camSource.id });
+  ctxBefore.canvasContext.calibratedBgYCbCr = new Float32Array([1, 2, 3]);
+  ctxBefore.lastStreamIdentity = `${camSource.id}:stream:old`;
+
+  // 1. Cambiar a iPhone Camera
+  const swapRes = await coord.switchCameraSourceDevice(
+    camSource.id,
+    'iphone-continuity',
+    'iPhone de Javier (Continuity)'
+  );
+  assert.equal(swapRes.ok, true);
+  assert.equal(swapRes.activeDeviceId, 'iphone-continuity');
+
+  const updatedSource = coord.getProject().sources.find((s) => s.id === camSource.id)!;
+  assert.equal(updatedSource.kind === 'camera' ? updatedSource.deviceId : '', 'iphone-continuity');
+  assert.equal(coord.getProgramSurface(), surfaceBefore);
+  assert.equal(micTrack.stopCount, 0);
+  assert.equal(micTrack.readyState, 'live');
+
+  // Transformación, estilo y procesamiento intactos
+  const updatedLayer = coord.getActiveScene()!.layers.find((l) => l.id === camLayer.id)!;
+  assert.equal(updatedLayer.transform.x, 0.12);
+  assert.equal(updatedLayer.style.maskShape, 'squircle');
+  assert.equal(
+    updatedSource.kind === 'camera' ? updatedSource.sharedProcessing?.filterId : undefined,
+    'cine-2383'
+  );
+
+  // Invalidación de contexto/caché y diagnóstico runtime real
+  assert.deepEqual(invalidatedSources, [camSource.id]);
+  assert.equal(ctxBefore.lastStreamIdentity, null);
+  assert.equal(ctxBefore.canvasContext.calibratedBgYCbCr, null);
+  const camDiag = coord.getDiagnosticsSnapshot().sources.find((s) => s.id === camSource.id);
+  assert.equal(camDiag?.activeDeviceId, 'iphone-continuity');
+  assert.equal(camDiag?.activeTrackLabel, 'iPhone de Javier (Continuity)');
+
+  // 2. Rollback si un dispositivo falla: conserva iPhone vivo y deviceId anterior
+  failIphone = true;
+  const secondCamAdd = await coord.switchCameraSourceDevice(camSource.id, 'iphone-continuity');
+  assert.equal(secondCamAdd.ok, true, 'Seleccionar el dispositivo ya activo debe reutilizarse sin fallar');
+
+  h.mediaDevices.getUserMedia = async () => {
+    const err = new Error('No such camera');
+    err.name = 'NotFoundError';
+    throw err;
+  };
+  const failedSwap = await coord.switchCameraSourceDevice(camSource.id, 'missing-usb-cam', 'USB Rota');
+  assert.equal(failedSwap.ok, false);
+  const sourceAfterFail = coord.getProject().sources.find((s) => s.id === camSource.id)!;
+  assert.equal(
+    sourceAfterFail.kind === 'camera' ? sourceAfterFail.deviceId : '',
+    'iphone-continuity'
+  );
+  assert.equal(
+    coord.getDiagnosticsSnapshot().sources.find((s) => s.id === camSource.id)?.status,
+    'live'
+  );
+
+  unsubInv();
+  registry.disposeAll();
+  coord.dispose();
+});
+
+test('CP-P03-B1 [2]: Grabación bloquea switchCameraSourceDevice y añadir segunda cámara iPhone convive sin interferir', async () => {
+  const h = createHarness();
+  const deviceCatalog: MediaDeviceDescriptor[] = [
+    { deviceId: 'facetime-hd', kind: 'videoinput', label: 'FaceTime HD Camera' },
+    { deviceId: 'iphone-cam', kind: 'videoinput', label: 'iPhone Camera' },
+    { deviceId: 'macbook-mic', kind: 'audioinput', label: 'MacBook Pro Mic' },
+  ];
+  h.mediaDevices.enumerateDevices = async () => deviceCatalog;
+  h.mediaDevices.getUserMedia = async (constraints) => {
+    const tracks: IntegrationMockTrack[] = [];
+    if (constraints?.video) {
+      const videoC = constraints.video as MediaTrackConstraints;
+      const reqId =
+        typeof videoC.deviceId === 'object' && videoC.deviceId && 'exact' in videoC.deviceId
+          ? String(videoC.deviceId.exact)
+          : 'facetime-hd';
+      const t = new IntegrationMockTrack({
+        id: `cam-${reqId}-${h.createdTracks.length}`,
+        kind: 'video',
+        label: reqId === 'iphone-cam' ? 'iPhone Camera' : 'FaceTime HD Camera',
+        settings: { deviceId: reqId, width: 1920, height: 1080, frameRate: 30 },
+      });
+      h.createdTracks.push(t);
+      tracks.push(t);
+    }
+    if (constraints?.audio) {
+      const a = new IntegrationMockTrack({
+        id: `mic-${h.createdTracks.length}`,
+        kind: 'audio',
+        label: 'MacBook Pro Mic',
+        settings: { deviceId: 'macbook-mic', sampleRate: 48000, channelCount: 1 },
+      });
+      h.createdTracks.push(a);
+      tracks.push(a);
+    }
+    return new IntegrationMockStream(`gum-${h.createdTracks.length}`, tracks);
+  };
+
+  const coord = new StudioCoordinator({
+    initialMode: 'studio',
+    storageAdapter: h.storageAdapter,
+    sourceManagerOptions: { mediaDevices: h.mediaDevices, mediaElements: h.mediaElements },
+    surfaceFactory: h.surfaces.factory,
+    scheduler: h.scheduler,
+    now: h.now,
+  });
+  await coord.mount();
+
+  const activeScene = coord.getActiveScene()!;
+  const primaryCam = coord.getProject().sources.find((s) => s.kind === 'camera')!;
+
+  // 1. Bloqueo durante grabación activa
+  coord.setRecordingLocked(true);
+  const blocked = await coord.switchCameraSourceDevice(primaryCam.id, 'iphone-cam', 'iPhone Camera');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.blockedByRecording, true);
+  coord.setRecordingLocked(false);
+
+  // 2. Añadir segunda cámara simultánea (iPhone Camera)
+  const addSecond = await coord.addRealSourceToScene(activeScene.id, {
+    kind: 'camera',
+    deviceId: 'iphone-cam',
+    name: 'iPhone Camera',
+  });
+  assert.equal(addSecond.ok, true);
+  assert.ok(addSecond.source && addSecond.layer);
+  assert.notEqual(addSecond.source.id, primaryCam.id);
+  assert.equal(coord.sourceManager.getEntry(primaryCam.id)?.state.status, 'live');
+  assert.equal(coord.sourceManager.getEntry(addSecond.source.id)?.state.status, 'live');
+  assert.equal(
+    coord.getDiagnosticsSnapshot().sources.find((s) => s.id === addSecond.source!.id)?.activeDeviceId,
+    'iphone-cam'
+  );
+
+  // Quitar capa y fuente de la segunda cámara no detiene la cámara principal ni el micrófono
+  const layerRemoved = coord.removeSceneLayer(activeScene.id, addSecond.layer.id);
+  assert.equal(layerRemoved.ok, true);
+  const removed = await coord.removeProjectSourceSafely(addSecond.source.id);
+  assert.equal(removed.ok, true);
+  assert.equal(coord.sourceManager.getEntry(primaryCam.id)?.state.status, 'live');
+
+  coord.dispose();
+});
+
