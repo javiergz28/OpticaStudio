@@ -1225,3 +1225,5 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 
 - Se sustituyó el paquete C3 anterior (292 MiB medidos con `du`) por el correctivo, se verificó el arranque desde Aplicaciones y se retiraron compilados y logs temporales. Se conservó el perfil y se rotó el respaldo único.
 - En la aplicación instalada, se observó el iPhone en vivo con sensor 1920 × 1080 horizontal. Se ajustó la capa que ya estaba guardada a 9:16, Todo (Contain), 1× y recorte de cero en los cuatro bordes. El lienzo quedó en 1080 × 1920. La comprobación del giro del teléfono sigue pendiente.
+- Dos lecturas del diagnóstico nativo con FaceTime, iPhone y micrófono en vivo, separadas por más de 30 s. WebGL2 a 1080 × 1920 registró 30,0 y 29,9 fps, cero cuadros omitidos en ambas y 0,28 ms CPU promedio por muestra. Pantalla y ventana estaban en espera y no se grabó.
+- Se solicitó en Google AI Studio la revisión de solo lectura del candidato `7d6c387`. La integración final queda pendiente de validar el hardware y conciliar la rama.
