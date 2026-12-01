@@ -1220,3 +1220,8 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - Ejecutar `./node_modules/.bin/electron tests/electron/c3-runner.cjs --filtered-pacing`. El escenario animado usa dos superficies sintéticas, filtro Clarendon aplicado por el pipeline de cámara, recorte de cuatro bordes y composición a 30 fps. Se descarta la primera muestra de calentamiento. Se informan por separado el tiempo síncrono de la llamada del filtro y el del compositor. Estos valores no miden por separado GPU, captura o codificación.
 - Mac ARM64, con WebGL2 y Canvas2D, horizontal 1920 × 1080 y vertical 1080 × 1920: **29,92–29,99 fps y cero cuadros omitidos** en las cuatro combinaciones durante las dos ventanas medidas de aproximadamente dos segundos por combinación en conjunto. La regresión de MediaPipe, transparencia, recuperación y paridad visual pasó.
 - **Pendiente:** medir 30 segundos con las dos cámaras reales, ventana compartida, recorte de persona activo y una grabación. Comparar tiempos de filtro y compositor con el coste de segmentación y verificar estabilidad del archivo. Evaluar optimizaciones con esas mediciones antes de ampliar a 4K. `dev` queda como base hasta la validación de Javier.
+
+### Verificación de la instalación
+
+- Se sustituyó el paquete C3 anterior (292 MiB medidos con `du`) por el correctivo, se verificó el arranque desde Aplicaciones y se retiraron compilados y logs temporales. Se conservó el perfil y se rotó el respaldo único.
+- En la aplicación instalada, se observó el iPhone en vivo con sensor 1920 × 1080 horizontal. Se ajustó la capa que ya estaba guardada a 9:16, Todo (Contain), 1× y recorte de cero en los cuatro bordes. El lienzo quedó en 1080 × 1920. La comprobación del giro del teléfono sigue pendiente.
