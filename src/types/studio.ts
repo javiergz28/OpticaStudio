@@ -7,6 +7,7 @@ import type {
   FocusSettings,
   RecordingFormatPref,
   ResolutionPresetId,
+  RotationDeg,
   StabilizationSettings,
   VisualEffectId,
 } from './camera';
@@ -194,6 +195,8 @@ export interface CameraSourceDefinition extends StudioSourceBase {
   preferredWidth: number;
   preferredHeight: number;
   preferredFps: 30 | 60;
+  /** Corrección manual de la señal relativa a la orientación que entrega la cámara. */
+  sensorRotation?: RotationDeg;
 }
 
 export interface WindowSourceDefinition extends StudioSourceBase {

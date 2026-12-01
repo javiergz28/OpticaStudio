@@ -28,7 +28,7 @@ import {
   type SwitchCameraSourceResult,
 } from '../engine/studioCoordinator';
 import type { AdaptableSceneLayoutId } from '../engine/layerEditor';
-import type { AspectRatioId, ResolutionPresetId } from '../types/camera';
+import type { AspectRatioId, ResolutionPresetId, RotationDeg } from '../types/camera';
 import type {
   LayerProcessing,
   LayerStyle,
@@ -123,6 +123,7 @@ export interface UseStudioEngineResult {
     deviceId: string,
     deviceLabelHint?: string
   ) => Promise<SwitchCameraSourceResult>;
+  setCameraSensorRotation: (sourceId: string, rotation: RotationDeg) => void;
   setResolutionProfile: (
     resolutionPreset: ResolutionPresetId,
     aspectRatio: AspectRatioId,
@@ -532,6 +533,13 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     [ensureCoordinator]
   );
 
+  const setCameraSensorRotation = useCallback(
+    (sourceId: string, rotation: RotationDeg) => {
+      ensureCoordinator().setCameraSensorRotation(sourceId, rotation);
+    },
+    [ensureCoordinator]
+  );
+
   const setResolutionProfile = useCallback(
     (
       nextPreset: ResolutionPresetId,
@@ -906,6 +914,7 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     authorizeDisplaySource,
     reconnectSource,
     switchCameraSourceDevice,
+    setCameraSensorRotation,
     setResolutionProfile,
     setBackendPreference,
     recoverLostContextWithCanvas2d,

@@ -64,7 +64,8 @@ import {
   type SourceManagerOptions,
   type SourceRuntimeEntry,
 } from './sourceManager';
-import type { AspectRatioId, ResolutionPresetId } from '../types/camera';
+import { isMobileCameraLabel } from './deviceCatalog';
+import type { AspectRatioId, ResolutionPresetId, RotationDeg } from '../types/camera';
 import type {
   LayerProcessing,
   LayerStyle,
@@ -1218,6 +1219,7 @@ export class StudioCoordinator {
             ...src,
             deviceId: resolvedDeviceId,
             deviceLabelHint: resolvedLabel,
+            sensorRotation: swapRes.unchanged ? src.sensorRotation : 0,
           }
         : src
     );
@@ -1235,6 +1237,28 @@ export class StudioCoordinator {
       unchanged: swapRes.unchanged,
       activeDeviceId: resolvedDeviceId,
     };
+  }
+
+  setCameraSensorRotation(sourceId: string, sensorRotation: RotationDeg): void {
+    const previous = this.project;
+    const camera = previous.sources.find((source) => source.id === sourceId);
+    if (camera?.kind !== 'camera' || camera.sensorRotation === sensorRotation) return;
+
+    const next = updateSource(previous, sourceId, () => ({ ...camera, sensorRotation }));
+    this.project = next;
+    this.history.recordChange(previous, next, { label: 'Girar señal de cámara' });
+    this.sourceManager.syncProjectDefinitions(next);
+    this.saver.schedule(next);
+    this.onStateChange?.();
+  }
+
+  private getDefaultCameraLayerTransform(deviceLabelHint?: string): Partial<LayerTransform> {
+    if (!isMobileCameraLabel(deviceLabelHint)) {
+      return { x: 0.66, y: 0.62, width: 0.3, height: 0.3, fitMode: 'cover' };
+    }
+    const height = 0.34;
+    const width = height * (9 / 16) * (this.outputHeight / this.outputWidth);
+    return { x: 0.96 - width, y: 0.62, width, height, aspectPreset: '9:16', fitMode: 'contain' };
   }
 
   setProcessedCameraSurface(frame: ProcessedLayerSurface | null): void {
@@ -2352,7 +2376,7 @@ export class StudioCoordinator {
           angleDeg: request.angleDeg ?? 135,
         });
       } else if (request.kind === 'camera') {
-        layerTransform = { x: 0.66, y: 0.62, width: 0.3, height: 0.3, fitMode: 'cover' };
+        layerTransform = this.getDefaultCameraLayerTransform(request.deviceLabelHint || request.name);
         layerStyle = { maskShape: 'rounded', borderRadiusPx: 18 };
         const baseCamName = request.name?.trim() || request.deviceLabelHint?.trim() || 'Cámara';
         const camCount = this.project.sources.filter((s) => s.kind === 'camera').length;
@@ -2585,7 +2609,7 @@ export class StudioCoordinator {
           : source.kind === 'window'
             ? { x: 0.05, y: 0.05, width: 0.9, height: 0.9, fitMode: 'contain' }
             : source.kind === 'camera'
-              ? { x: 0.66, y: 0.62, width: 0.3, height: 0.3, fitMode: 'cover' }
+              ? this.getDefaultCameraLayerTransform(source.deviceLabelHint || source.name)
               : { x: 0.15, y: 0.15, width: 0.7, height: 0.7, fitMode: 'contain' };
 
       const layerRes = addLayerToScene(nextProject, sceneId, source.id, {

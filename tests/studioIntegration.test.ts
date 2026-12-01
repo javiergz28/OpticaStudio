@@ -2303,6 +2303,23 @@ test('CP-P03-B1 [2]: Grabación bloquea switchCameraSourceDevice y añadir segun
   assert.equal(addSecond.ok, true);
   assert.ok(addSecond.source && addSecond.layer);
   assert.notEqual(addSecond.source.id, primaryCam.id);
+  assert.equal(addSecond.layer.transform.aspectPreset, '9:16');
+  assert.equal(addSecond.layer.transform.fitMode, 'contain');
+  const { outputWidth, outputHeight } = coord.getDiagnosticsSnapshot();
+  const { width, height } = addSecond.layer.transform;
+  assert.ok(Math.abs((width * outputWidth) / (height * outputHeight) - 9 / 16) < 0.001);
+
+  const phone = addSecond.source;
+  assert.equal(phone.kind, 'camera');
+  if (phone.kind !== 'camera') throw new Error('Fuente de prueba incorrecta');
+  const stream = coord.sourceManager.getEntry(phone.id)?.resources.mediaStream;
+  coord.setCameraSensorRotation(phone.id, 90);
+  const rotated = coord.getProject().sources.find((source) => source.id === phone.id);
+  assert.equal(rotated?.kind === 'camera' && rotated.sensorRotation, 90);
+  const primary = coord.getProject().sources.find((source) => source.id === primaryCam.id);
+  assert.equal(primary?.kind === 'camera' && primary.sensorRotation, undefined);
+  assert.equal(coord.sourceManager.getEntry(phone.id)?.resources.mediaStream, stream);
+
   assert.equal(coord.sourceManager.getEntry(primaryCam.id)?.state.status, 'live');
   assert.equal(coord.sourceManager.getEntry(addSecond.source.id)?.state.status, 'live');
   assert.equal(
@@ -2313,6 +2330,7 @@ test('CP-P03-B1 [2]: Grabación bloquea switchCameraSourceDevice y añadir segun
   const otherScene = coord.getProject().scenes.find((scene) => scene.id !== activeScene.id)!;
   const otherUse = await coord.addExistingSourceToScene(otherScene.id, addSecond.source.id);
   assert.equal(otherUse.ok, true);
+  assert.equal(otherUse.layer?.transform.aspectPreset, '9:16');
   assert.equal((await coord.removeProjectSourceSafely(addSecond.source.id, [activeScene.id])).ok, false);
 
   coord.setRecordingLocked(true);

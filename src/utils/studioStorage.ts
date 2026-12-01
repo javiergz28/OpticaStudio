@@ -127,6 +127,9 @@ function normalizeSourceRecord(raw: unknown): StudioSource | null {
 
   const cleaned = sanitizeSerializableValue(raw);
   if (!isPlainObject(cleaned)) return null;
+  if (raw.kind === 'camera' && ![0, 90, 180, 270].some((angle) => angle === cleaned.sensorRotation)) {
+    delete cleaned.sensorRotation;
+  }
 
   return {
     ...(cleaned as unknown as StudioSource),

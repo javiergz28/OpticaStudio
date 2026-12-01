@@ -1,6 +1,12 @@
 import type { MediaDeviceDescriptor, SourceRuntimeEntry } from './sourceManager';
 import type { CameraSourceDefinition, StudioScene, StudioSource } from '../types/studio';
 
+export function isMobileCameraLabel(label?: string): boolean {
+  return Boolean(
+    label && /\b(?:iphone|android|continuity camera)\b/i.test(label) && !/\bdesk view\b/i.test(label)
+  );
+}
+
 export interface NormalizedDeviceCatalog {
   videoDevices: MediaDeviceDescriptor[];
   audioDevices: MediaDeviceDescriptor[];

@@ -86,6 +86,7 @@ import type { PreferredCompositorBackend } from './engine/studioCoordinator';
 import type { MediaDeviceDescriptor, MediaStreamLike } from './engine/sourceManager';
 import {
   DeviceRefreshSequencer,
+  isMobileCameraLabel,
   normalizeDeviceCatalog,
   resolveEffectiveStudioCameraState,
   resolveStudioCameraTarget,
@@ -469,6 +470,20 @@ export default function App() {
     studioCameraTarget,
     videoDevices,
   ]);
+
+  const isPrimaryStudioCamera = studioCameraTarget?.id ===
+    studioEngine.projectSources.find((source) => source.kind === 'camera')?.id;
+  const activeCameraRotation = studioEngine.engineMode === 'studio'
+    ? studioCameraTarget?.sensorRotation ?? (isPrimaryStudioCamera ? rotation : 0)
+    : rotation;
+  const rotateActiveCamera = () => {
+    const nextRotation = ((activeCameraRotation + 90) % 360) as RotationDeg;
+    if (studioEngine.engineMode === 'studio') {
+      if (studioCameraTarget) studioEngine.setCameraSensorRotation(studioCameraTarget.id, nextRotation);
+    } else {
+      setRotation(nextRotation);
+    }
+  };
 
   const effectiveCameraStatus =
     studioEngine.engineMode === 'studio' && studioCameraUi
@@ -1262,6 +1277,24 @@ export default function App() {
         }
         const activeLabel =
           chosen?.label || res.entry?.details.activeTrackLabel || target.name;
+        if (!res.unchanged && isMobileCameraLabel(activeLabel) && activeStudioScene) {
+          const visualLayers = activeStudioScene.layers.filter((layer) =>
+            layer.visible && isVisualSourceEditable(
+              engine.projectSources.find((source) => source.id === layer.sourceId)
+            )
+          );
+          const onlyLayer = visualLayers.length === 1 ? visualLayers[0] : undefined;
+          if (onlyLayer?.sourceId === target.id && !onlyLayer.locked) {
+            const profile = engine.setResolutionProfile(resolutionPreset, '9:16');
+            if (profile.ok) {
+              setAspectRatio('9:16');
+              engine.updateSceneLayerTransform(activeStudioScene.id, onlyLayer.id, {
+                aspectPreset: '9:16',
+                fitMode: 'contain',
+              });
+            }
+          }
+        }
         showToast(`Cámara activa: ${activeLabel}`);
         return;
       }
@@ -2680,13 +2713,15 @@ export default function App() {
                     ? {
                         mirror: s.mirror,
                         flipVertical: s.flipVertical,
-                        rotation: s.rotation,
+                        rotation: source.kind === 'camera' ? source.sensorRotation ?? s.rotation : s.rotation,
                         fitMode: s.fitMode,
                         zoom: s.zoom,
                         panX: s.panX,
                         panY: s.panY,
                       }
-                    : undefined,
+                    : source.kind === 'camera' && source.sensorRotation
+                      ? { rotation: source.sensorRotation }
+                      : undefined,
                   onCalibrated: () => {
                     if (isPrimaryCam) {
                       setBackground((prev) => ({ ...prev, hasCalibratedBg: true }));
@@ -3395,8 +3430,8 @@ export default function App() {
           onRetryCamera={() => {
             void handleRetryCamera();
           }}
-          rotation={rotation}
-          onRotate90={() => setRotation((r) => ((r + 90) % 360) as RotationDeg)}
+          rotation={activeCameraRotation}
+          onRotate90={rotateActiveCamera}
           mirror={mirror}
           onToggleMirror={() => setMirror((v) => !v)}
           frozen={frozen}
@@ -3569,8 +3604,8 @@ export default function App() {
             }}
             fitMode={fitMode}
             onChangeFitMode={setFitMode}
-            rotation={rotation}
-            onRotate90={() => setRotation((r) => ((r + 90) % 360) as RotationDeg)}
+            rotation={activeCameraRotation}
+            onRotate90={rotateActiveCamera}
             mirror={mirror}
             onToggleMirror={() => setMirror((v) => !v)}
             flipVertical={flipVertical}
