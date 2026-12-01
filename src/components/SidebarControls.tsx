@@ -235,6 +235,7 @@ interface SidebarControlsProps {
   selectedAudioId: string;
   sensorSize: { w: number; h: number };
   cameraSensorSize: { w: number; h: number } | null;
+  studioSecondaryCamera?: boolean;
   cameraStatus: 'idle' | 'live' | 'error';
   cameraLabel?: string;
   cameraErrorMsg?: string | null;
@@ -692,6 +693,7 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
                   size="sm"
                   variant={props.rotation !== 0 ? 'amber' : 'regular'}
                   selected={props.rotation !== 0}
+                  disabled={props.isRecording}
                   onClick={props.onRotate90}
                   leadingIcon={<RotateCw className="w-3.5 h-3.5" />}
                 >
@@ -707,6 +709,12 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
                   Voltear
                 </GlassButton>
               </div>
+              {props.studioSecondaryCamera && (
+                <p className="text-[11px] text-[var(--text-tertiary)]">
+                  Rotar afecta a la cámara elegida. Espejo, Voltear y el ajuste superior de encuadre afectan a la principal.
+                  Para encuadrar esta capa, usá su sección Encuadre.
+                </p>
+              )}
             </GlassDisclosure>
 
             {studioPanel?.engineMode === 'studio' &&

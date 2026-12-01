@@ -1227,3 +1227,18 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - En la aplicación instalada, se observó el iPhone en vivo con sensor 1920 × 1080 horizontal. Se ajustó la capa que ya estaba guardada a 9:16, Todo (Contain), 1× y recorte de cero en los cuatro bordes. El lienzo quedó en 1080 × 1920. La comprobación del giro del teléfono sigue pendiente.
 - Dos lecturas del diagnóstico nativo con FaceTime, iPhone y micrófono en vivo, separadas por más de 30 s. WebGL2 a 1080 × 1920 registró 30,0 y 29,9 fps, cero cuadros omitidos en ambas y 0,28 ms CPU promedio por muestra. Pantalla y ventana estaban en espera y no se grabó.
 - Se solicitó en Google AI Studio la revisión de solo lectura del candidato `7d6c387`. La integración final queda pendiente de validar el hardware y conciliar la rama.
+
+### Revisión cruzada y segundo paquete
+
+- Gemini leyó el diff de `7d6c387` y señaló tres casos corregidos en el candidato: giro durante grabación o con capa bloqueada, caja antigua al convertir una escena de cámara única a 9:16 y corrección manual aplicada de nuevo al cambiar la orientación de fotograma. La corrección manual conserva la orientación de entrada al momento de aplicarla y se suspende cuando la pista cambia de horizontal a vertical o viceversa. El inspector aclara el alcance de los controles de cámara principal ante una secundaria seleccionada.
+- Resultado posterior: 152/152, lint, compilación, firma local y regresión en Electron. Instalado desde una sola ruta, con respaldo verificado del perfil, paquete anterior y temporales retirados. SHA-256 actualizado de `app.asar`: `13c1192dea507e64decc6172b5dace7036012531e6fab31b82554233b9766439`.
+- Segunda corrida sintética CP-P03-D (ms de llamadas CPU, promedio/máximo, filtro y compositor respectivamente).
+
+| Backend | Salida | FPS | Cuadros omitidos | Filtro (ms) | Compositor (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| WebGL2 | 1920 × 1080 | 30,02 | 0 | 0,115 / 0,2 | 0,142 / 0,3 |
+| Canvas2D | 1920 × 1080 | 29,99 | 0 | 0,128 / 0,3 | 0,093 / 0,2 |
+| WebGL2 | 1080 × 1920 | 29,96 | 0 | 0,120 / 0,2 | 0,133 / 0,2 |
+| Canvas2D | 1080 × 1920 | 29,95 | 0 | 0,120 / 0,2 | 0,083 / 0,2 |
+
+- La prueba filtrada usa superficies sintéticas a tamaño de salida y el renderizador de cámara directamente. Queda pendiente medir la ruta completa con resolver de contextos, segmentación, pantalla compartida y grabación, así como el giro físico. Se conserva el encuadre completo aun si la señal de entrada es horizontal.

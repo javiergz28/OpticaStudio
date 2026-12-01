@@ -1,10 +1,28 @@
 import type { MediaDeviceDescriptor, SourceRuntimeEntry } from './sourceManager';
+import type { RotationDeg } from '../types/camera';
 import type { CameraSourceDefinition, StudioScene, StudioSource } from '../types/studio';
 
 export function isMobileCameraLabel(label?: string): boolean {
   return Boolean(
     label && /\b(?:iphone|android|continuity camera)\b/i.test(label) && !/\bdesk view\b/i.test(label)
   );
+}
+
+export function frameOrientation(width = 0, height = 0): CameraSourceDefinition['sensorRotationInput'] {
+  if (width <= 0 || height <= 0 || width === height) return undefined;
+  return height > width ? 'portrait' : 'landscape';
+}
+
+export function resolveCameraSensorRotation(
+  camera: CameraSourceDefinition,
+  fallback: RotationDeg,
+  width?: number,
+  height?: number
+): RotationDeg {
+  const orientation = frameOrientation(width, height);
+  return orientation && camera.sensorRotationInput && orientation !== camera.sensorRotationInput
+    ? 0
+    : camera.sensorRotation ?? fallback;
 }
 
 export interface NormalizedDeviceCatalog {

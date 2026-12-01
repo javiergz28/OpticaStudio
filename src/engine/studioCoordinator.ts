@@ -64,7 +64,7 @@ import {
   type SourceManagerOptions,
   type SourceRuntimeEntry,
 } from './sourceManager';
-import { isMobileCameraLabel } from './deviceCatalog';
+import { frameOrientation, isMobileCameraLabel } from './deviceCatalog';
 import type { AspectRatioId, ResolutionPresetId, RotationDeg } from '../types/camera';
 import type {
   LayerProcessing,
@@ -1220,6 +1220,7 @@ export class StudioCoordinator {
             deviceId: resolvedDeviceId,
             deviceLabelHint: resolvedLabel,
             sensorRotation: swapRes.unchanged ? src.sensorRotation : 0,
+            sensorRotationInput: swapRes.unchanged ? src.sensorRotationInput : undefined,
           }
         : src
     );
@@ -1240,11 +1241,18 @@ export class StudioCoordinator {
   }
 
   setCameraSensorRotation(sourceId: string, sensorRotation: RotationDeg): void {
+    if (this.recordingLocked) return;
     const previous = this.project;
     const camera = previous.sources.find((source) => source.id === sourceId);
-    if (camera?.kind !== 'camera' || camera.sensorRotation === sensorRotation) return;
+    if (camera?.kind !== 'camera') return;
 
-    const next = updateSource(previous, sourceId, () => ({ ...camera, sensorRotation }));
+    const video = this.sourceManager.getEntry(sourceId)?.resources.videoElement;
+    const sensorRotationInput = sensorRotation > 0
+      ? frameOrientation(video?.videoWidth, video?.videoHeight)
+      : undefined;
+    if (camera.sensorRotation === sensorRotation && camera.sensorRotationInput === sensorRotationInput) return;
+
+    const next = updateSource(previous, sourceId, () => ({ ...camera, sensorRotation, sensorRotationInput }));
     this.project = next;
     this.history.recordChange(previous, next, { label: 'Girar señal de cámara' });
     this.sourceManager.syncProjectDefinitions(next);

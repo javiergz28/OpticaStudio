@@ -130,6 +130,9 @@ function normalizeSourceRecord(raw: unknown): StudioSource | null {
   if (raw.kind === 'camera' && ![0, 90, 180, 270].some((angle) => angle === cleaned.sensorRotation)) {
     delete cleaned.sensorRotation;
   }
+  if (raw.kind === 'camera' && cleaned.sensorRotationInput !== 'portrait' && cleaned.sensorRotationInput !== 'landscape') {
+    delete cleaned.sensorRotationInput;
+  }
 
   return {
     ...(cleaned as unknown as StudioSource),

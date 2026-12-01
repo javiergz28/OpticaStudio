@@ -2316,6 +2316,10 @@ test('CP-P03-B1 [2]: Grabación bloquea switchCameraSourceDevice y añadir segun
   coord.setCameraSensorRotation(phone.id, 90);
   const rotated = coord.getProject().sources.find((source) => source.id === phone.id);
   assert.equal(rotated?.kind === 'camera' && rotated.sensorRotation, 90);
+  coord.setRecordingLocked(true);
+  coord.setCameraSensorRotation(phone.id, 180);
+  assert.equal(coord.getProject().sources.find((source) => source.id === phone.id), rotated);
+  coord.setRecordingLocked(false);
   const primary = coord.getProject().sources.find((source) => source.id === primaryCam.id);
   assert.equal(primary?.kind === 'camera' && primary.sensorRotation, undefined);
   assert.equal(coord.sourceManager.getEntry(phone.id)?.resources.mediaStream, stream);

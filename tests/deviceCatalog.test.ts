@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   DeviceRefreshSequencer,
   normalizeDeviceCatalog,
+  resolveCameraSensorRotation,
   resolveEffectiveStudioCameraState,
   resolveStudioCameraTarget,
 } from '../src/engine/deviceCatalog';
@@ -237,4 +238,17 @@ test('deviceCatalog [4]: resolveEffectiveStudioCameraState refleja hardware real
   assert.equal(errState.sensorSize, null, 'Un fallo nunca presenta dimensiones antiguas como señal viva');
   assert.equal(errState.errorMessage, 'La cámara solicitada no está disponible.');
   assert.equal(errState.cameraLabel, 'iPhone Camera');
+});
+
+
+test('El giro manual se aplica solo mientras la señal conserve su orientación de entrada', () => {
+  const phone: CameraSourceDefinition = {
+    id: 'phone', kind: 'camera', name: 'iPhone', createdAt: 1, deviceId: 'test',
+    preferredWidth: 1920, preferredHeight: 1080, preferredFps: 30,
+    sensorRotation: 90, sensorRotationInput: 'landscape',
+  };
+  assert.equal(resolveCameraSensorRotation(phone, 0, 1920, 1080), 90);
+  assert.equal(resolveCameraSensorRotation(phone, 0, 1080, 1920), 0);
+  delete phone.sensorRotationInput;
+  assert.equal(resolveCameraSensorRotation(phone, 0, 1080, 1920), 90);
 });

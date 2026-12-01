@@ -197,6 +197,7 @@ export interface CameraSourceDefinition extends StudioSourceBase {
   preferredFps: 30 | 60;
   /** Corrección manual de la señal relativa a la orientación que entrega la cámara. */
   sensorRotation?: RotationDeg;
+  sensorRotationInput?: 'portrait' | 'landscape';
 }
 
 export interface WindowSourceDefinition extends StudioSourceBase {

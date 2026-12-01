@@ -88,11 +88,13 @@ import {
   DeviceRefreshSequencer,
   isMobileCameraLabel,
   normalizeDeviceCatalog,
+  resolveCameraSensorRotation,
   resolveEffectiveStudioCameraState,
   resolveStudioCameraTarget,
 } from './engine/deviceCatalog';
 import {
   computeKeyboardNudgeTransform,
+  computeLayerAspectTransform,
   isVisualSourceEditable,
 } from './engine/layerEditor';
 import { useStudioEngine } from './hooks/useStudioEngine';
@@ -473,16 +475,27 @@ export default function App() {
 
   const isPrimaryStudioCamera = studioCameraTarget?.id ===
     studioEngine.projectSources.find((source) => source.kind === 'camera')?.id;
-  const activeCameraRotation = studioEngine.engineMode === 'studio'
-    ? studioCameraTarget?.sensorRotation ?? (isPrimaryStudioCamera ? rotation : 0)
+  const activeCameraRotation = studioCameraTarget
+    ? resolveCameraSensorRotation(studioCameraTarget, isPrimaryStudioCamera ? rotation : 0,
+        studioCameraUi?.sensorSize?.w, studioCameraUi?.sensorSize?.h)
     : rotation;
   const rotateActiveCamera = () => {
-    const nextRotation = ((activeCameraRotation + 90) % 360) as RotationDeg;
-    if (studioEngine.engineMode === 'studio') {
-      if (studioCameraTarget) studioEngine.setCameraSensorRotation(studioCameraTarget.id, nextRotation);
-    } else {
-      setRotation(nextRotation);
+    if (isRecording) {
+      showToast('No se permite girar la cámara durante la grabación');
+      return;
     }
+    const nextRotation = ((activeCameraRotation + 90) % 360) as RotationDeg;
+    if (studioEngine.engineMode !== 'studio') {
+      setRotation(nextRotation);
+      return;
+    }
+    if (!studioCameraTarget) return;
+    const layers = activeStudioScene?.layers.filter((layer) => layer.sourceId === studioCameraTarget.id);
+    if (layers?.some((layer) => layer.locked)) {
+      showToast('Desbloquea la capa para girar su cámara');
+      return;
+    }
+    studioEngine.setCameraSensorRotation(studioCameraTarget.id, nextRotation);
   };
 
   const effectiveCameraStatus =
@@ -1277,10 +1290,12 @@ export default function App() {
         }
         const activeLabel =
           chosen?.label || res.entry?.details.activeTrackLabel || target.name;
-        if (!res.unchanged && isMobileCameraLabel(activeLabel) && activeStudioScene) {
-          const visualLayers = activeStudioScene.layers.filter((layer) =>
+        const updatedProject = engine.getProject();
+        const scene = updatedProject.scenes.find((item) => item.id === updatedProject.activeSceneId);
+        if (!res.unchanged && isMobileCameraLabel(activeLabel) && scene && scene.id === activeStudioScene?.id) {
+          const visualLayers = scene.layers.filter((layer) =>
             layer.visible && isVisualSourceEditable(
-              engine.projectSources.find((source) => source.id === layer.sourceId)
+              updatedProject.sources.find((source) => source.id === layer.sourceId)
             )
           );
           const onlyLayer = visualLayers.length === 1 ? visualLayers[0] : undefined;
@@ -1288,10 +1303,16 @@ export default function App() {
             const profile = engine.setResolutionProfile(resolutionPreset, '9:16');
             if (profile.ok) {
               setAspectRatio('9:16');
-              engine.updateSceneLayerTransform(activeStudioScene.id, onlyLayer.id, {
+              const output = engine.getProgramCanvas();
+              const { transform } = computeLayerAspectTransform(onlyLayer.transform, {
+                scene,
+                layer: onlyLayer,
+                sources: updatedProject.sources,
                 aspectPreset: '9:16',
-                fitMode: 'contain',
+                outputWidth: output?.width ?? 1080,
+                outputHeight: output?.height ?? 1920,
               });
+              engine.updateSceneLayerTransform(scene.id, onlyLayer.id, { ...transform, fitMode: 'contain' });
             }
           }
         }
@@ -2702,6 +2723,9 @@ export default function App() {
                 }
 
                 const isPrimaryCam = source.id === primaryCameraSourceId;
+                const sensorRotation = source.kind === 'camera'
+                  ? resolveCameraSensorRotation(source, isPrimaryCam ? s.rotation : 0, videoEl?.videoWidth, videoEl?.videoHeight)
+                  : 0;
                 const res = registry.processLayer({
                   source,
                   layer,
@@ -2713,14 +2737,14 @@ export default function App() {
                     ? {
                         mirror: s.mirror,
                         flipVertical: s.flipVertical,
-                        rotation: source.kind === 'camera' ? source.sensorRotation ?? s.rotation : s.rotation,
+                        rotation: sensorRotation,
                         fitMode: s.fitMode,
                         zoom: s.zoom,
                         panX: s.panX,
                         panY: s.panY,
                       }
-                    : source.kind === 'camera' && source.sensorRotation
-                      ? { rotation: source.sensorRotation }
+                    : sensorRotation
+                      ? { rotation: sensorRotation }
                       : undefined,
                   onCalibrated: () => {
                     if (isPrimaryCam) {
@@ -3555,6 +3579,7 @@ export default function App() {
             selectedVideoId={effectiveSelectedVideoId}
             selectedAudioId={selectedAudioId}
             sensorSize={sensorSize}
+            studioSecondaryCamera={Boolean(studioCameraTarget && !isPrimaryStudioCamera)}
             cameraSensorSize={studioEngine.engineMode === 'studio'
               ? studioCameraUi?.sensorSize ?? null
               : cameraStatus === 'live' ? sensorSize : null}

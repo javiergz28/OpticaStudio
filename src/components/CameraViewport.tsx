@@ -1556,6 +1556,7 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
                     size="sm"
                     selected={rotation !== 0}
                     label={`Rotar 90° (Actual: ${rotation}°)`}
+                    disabled={isRecording}
                     onClick={onRotate90}
                   >
                     <RotateCw className="w-3.5 h-3.5" />
@@ -1567,6 +1568,7 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
                     size="xs"
                     selected={rotation !== 0}
                     aria-label={`Rotar 90° (Actual: ${rotation}°)`}
+                    disabled={isRecording}
                     onClick={onRotate90}
                     leadingIcon={<RotateCw className="w-3.5 h-3.5" />}
                   >
@@ -1930,6 +1932,7 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
                       <GlassButton
                         size="xs"
                         selected={rotation !== 0}
+                        disabled={isRecording}
                         onClick={onRotate90}
                         className="w-full !justify-start"
                         leadingIcon={<RotateCw className="w-3.5 h-3.5 shrink-0" />}
