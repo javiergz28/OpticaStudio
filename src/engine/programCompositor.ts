@@ -157,9 +157,18 @@ export interface ActiveTransitionState {
   progress: number;
 }
 
+export interface CompositorPacingSample {
+  elapsedMs: number;
+  frames: number;
+  missedFrameSlots: number;
+  averageRenderMs: number;
+  maxRenderMs: number;
+}
+
 export interface CompositorFrameStats {
   renderedFrames: number;
   droppedOrSkippedTicks: number;
+  pacingSample: Readonly<CompositorPacingSample> | null;
   lastRenderAt: number;
   lastRenderDurationMs: number;
   effectiveFps: number;
@@ -2613,6 +2622,13 @@ export class ProgramCompositor {
   private lastRenderAt = 0;
   private lastRenderDurationMs = 0;
   private effectiveFps = 0;
+  private nextFrameAt: number | null = null;
+  private pacingSample: Readonly<CompositorPacingSample> | null = null;
+  private pacingStartAt: number | null = null;
+  private pacingFrames = 0;
+  private pacingMissedSlots = 0;
+  private pacingRenderTotalMs = 0;
+  private pacingRenderMaxMs = 0;
 
   private onFrameRendered?: (stats: CompositorFrameStats) => void;
   private onTransitionComplete?: (outgoingSceneId: string, incomingSceneId: string) => void;
@@ -2667,10 +2683,13 @@ export class ProgramCompositor {
     this.outputWidth = nextW;
     this.outputHeight = nextH;
     this.backend.resize(nextW, nextH);
+    this.resetFramePacing();
   }
 
   setTargetFps(fps: CompositorTargetFps): void {
+    if (fps === this.targetFps) return;
     this.targetFps = fps;
+    this.resetFramePacing();
   }
 
   setUnavailableSourcePolicy(policy: UnavailableSourcePolicy): void {
@@ -2852,6 +2871,7 @@ export class ProgramCompositor {
   start(): boolean {
     if (this.disposed || this.isRunning) return false;
     this.isRunning = true;
+    this.resetFramePacing();
 
     const tick = () => {
       if (!this.isRunning || this.disposed) return;
@@ -2884,15 +2904,23 @@ export class ProgramCompositor {
   step(forceRender = false): boolean {
     if (this.disposed || !this.activeScene) return false;
 
+    if (forceRender) return this.renderFrameNow();
+
     const timestamp = this.now();
     const frameIntervalMs = 1000 / this.targetFps;
-
-    if (!forceRender && this.lastRenderAt > 0 && timestamp - this.lastRenderAt < frameIntervalMs) {
+    const deadline = this.nextFrameAt ?? timestamp;
+    const elapsedFromDeadline = timestamp - deadline;
+    // Una tolerancia submilisegundo evita perder un tick por jitter de pantalla.
+    const toleranceMs = 0.5;
+    if (elapsedFromDeadline < -toleranceMs) {
       this.droppedOrSkippedTicks += 1;
       return false;
     }
 
-    return this.renderFrameAt(timestamp);
+    const missedSlots = Math.floor((elapsedFromDeadline + toleranceMs) / frameIntervalMs);
+    // Conservar la fase del objetivo evita acumular cada retraso de requestAnimationFrame.
+    this.nextFrameAt = deadline + (missedSlots + 1) * frameIntervalMs;
+    return this.renderFrameAt(timestamp, missedSlots);
   }
 
   renderFrameNow(): boolean {
@@ -2900,14 +2928,47 @@ export class ProgramCompositor {
     return this.renderFrameAt(this.now());
   }
 
-  private renderFrameAt(timestamp: number): boolean {
+  private resetFramePacing(): void {
+    this.nextFrameAt = null;
+    this.effectiveFps = 0;
+    this.pacingSample = null;
+    this.beginPacingSample(null);
+  }
+
+  private beginPacingSample(timestamp: number | null): void {
+    this.pacingStartAt = timestamp;
+    this.pacingFrames = 0;
+    this.pacingMissedSlots = 0;
+    this.pacingRenderTotalMs = 0;
+    this.pacingRenderMaxMs = 0;
+  }
+
+  private recordPacedFrame(timestamp: number, missedSlots: number): void {
+    if (this.pacingStartAt === null) {
+      this.beginPacingSample(timestamp);
+      return;
+    }
+    this.pacingFrames += 1;
+    this.pacingMissedSlots += missedSlots;
+    this.pacingRenderTotalMs += this.lastRenderDurationMs;
+    this.pacingRenderMaxMs = Math.max(this.pacingRenderMaxMs, this.lastRenderDurationMs);
+    const elapsedMs = timestamp - this.pacingStartAt;
+    if (elapsedMs < 1000) return;
+
+    this.effectiveFps = Math.round((this.pacingFrames / elapsedMs) * 10000) / 10;
+    this.pacingSample = Object.freeze({
+      elapsedMs,
+      frames: this.pacingFrames,
+      missedFrameSlots: this.pacingMissedSlots,
+      averageRenderMs: this.pacingRenderTotalMs / this.pacingFrames,
+      maxRenderMs: this.pacingRenderMaxMs,
+    });
+    this.beginPacingSample(timestamp);
+  }
+
+  private renderFrameAt(timestamp: number, missedSlots?: number): boolean {
     if (!this.activeScene) return false;
     const renderStart = this.now();
-
-    if (this.lastRenderAt > 0) {
-      const dt = Math.max(1, timestamp - this.lastRenderAt);
-      this.effectiveFps = Math.round((1000 / dt) * 10) / 10;
-    }
     this.lastRenderAt = timestamp;
 
     if (this.activeTransition && this.outgoingScene) {
@@ -2940,6 +3001,7 @@ export class ProgramCompositor {
 
     this.renderedFrames += 1;
     this.lastRenderDurationMs = Math.max(0, this.now() - renderStart);
+    if (missedSlots !== undefined) this.recordPacedFrame(timestamp, missedSlots);
     this.onFrameRendered?.(this.getStats());
     return true;
   }
@@ -3223,6 +3285,7 @@ export class ProgramCompositor {
     return {
       renderedFrames: this.renderedFrames,
       droppedOrSkippedTicks: this.droppedOrSkippedTicks,
+      pacingSample: this.pacingSample,
       lastRenderAt: this.lastRenderAt,
       lastRenderDurationMs: this.lastRenderDurationMs,
       effectiveFps: this.effectiveFps,

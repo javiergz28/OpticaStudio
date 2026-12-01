@@ -3924,18 +3924,31 @@ export const SidebarControls: React.FC<SidebarControlsProps> = (props) => {
                         <span>
                           {props.studioEnginePanel.diagnosticsSnapshot.outputWidth}×
                           {props.studioEnginePanel.diagnosticsSnapshot.outputHeight} ·{' '}
-                          {props.studioEnginePanel.diagnosticsSnapshot.effectiveFps.toFixed(1)} fps
+                          {props.studioEnginePanel.diagnosticsSnapshot.targetFps} fps objetivo
                         </span>
                       </div>
-                      <div className="flex justify-between">
-                        <span className="text-[var(--text-tertiary)]">Render</span>
-                        <span>
-                          {props.studioEnginePanel.diagnosticsSnapshot.lastRenderDurationMs.toFixed(
-                            2
-                          )}{' '}
-                          ms · {props.studioEnginePanel.diagnosticsSnapshot.renderedFrames} frames
-                        </span>
-                      </div>
+                      {props.studioEnginePanel.diagnosticsSnapshot.pacingSample ? (
+                        <>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-[var(--text-tertiary)]">Cadencia del programa</span>
+                            <span>{props.studioEnginePanel.diagnosticsSnapshot.effectiveFps.toFixed(1)} fps</span>
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-[var(--text-tertiary)]">Render CPU</span>
+                            <span>
+                              {props.studioEnginePanel.diagnosticsSnapshot.pacingSample.averageRenderMs.toFixed(2)}
+                              {' ms prom. · '}
+                              {props.studioEnginePanel.diagnosticsSnapshot.pacingSample.maxRenderMs.toFixed(2)} máx.
+                            </span>
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-[var(--text-tertiary)]">Cuadros de programa omitidos</span>
+                            <span>{props.studioEnginePanel.diagnosticsSnapshot.pacingSample.missedFrameSlots}</span>
+                          </div>
+                        </>
+                      ) : (
+                        <p className="text-[var(--text-tertiary)]">Esperando la primera muestra de cadencia.</p>
+                      )}
                       <div className="flex justify-between">
                         <span className="text-[var(--text-tertiary)]">Fuentes / Tracks</span>
                         <span>

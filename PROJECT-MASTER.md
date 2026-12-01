@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P03-A y B aprobados físicamente. CP-P03-C1 implementa eliminación de fuentes, formulario adaptable y diagnóstico de cámaras. Pruebas técnicas 146/146 en ARM64. Pendiente repetir giro físico con iPhone conectado y medir rendimiento de dos fuentes.
+> **Estado actual:** El usuario validó la eliminación de fuentes de CP-P03-C1. CP-P03-C2 instalado y verificado técnicamente a 1080p con 147 pruebas. Pendiente prueba sostenida y giro físico del iPhone con Continuity Camera.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -1116,3 +1116,19 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 - Instalación única verificada en /Applications/Optica Studio.app. SHA-256 app.asar: 310cf7c2d004ad2b0b25f9c3c00c970ee5b8eb16a1099d9bd87588c9b7da2490. Se comprobó el arranque con FaceTime en vivo y señal horizontal de 1920 × 1080, con la salida 9:16 existente.
 - Comprobado en la interfaz: el formulario aparece dentro del panel desde Fuentes y Capas, enumera cámaras y micrófonos, y permite cambiar el tipo. Con una fuente en uso, el diálogo indica la escena afectada. Se comprobó que Cancelar conserva la fuente. La eliminación confirmada y la restauración tras guardar se comprobaron con el adaptador de almacenamiento de pruebas y en la sesión de validación del usuario.
 - Paquete anterior trasladado a Papelera, temporales de compilación retirados y respaldo anterior del perfil rotado tras verificar la instalación.
+
+
+## 19. CP-P03-C2 — Cadencia del compositor a 1080p (2026-12-01)
+
+- El usuario confirmó que pudo eliminar fuentes en CP-P03-C1.
+- El compositor mantiene plazos de render a intervalos fijos. Los refrescos tempranos del monitor se omiten sin contarlos como cuadros perdidos. Los redibujos manuales quedan fuera de la muestra de cadencia y no desplazan el próximo plazo.
+- **Grabación → Laboratorio Experimental · Studio Engine → Ver diagnóstico** muestra FPS efectivos, coste promedio y máximo del compositor en CPU y cuadros de programa omitidos durante la última muestra de al menos un segundo. La medida no representa el tiempo de IA, GPU ni cuadros descartados por el archivo codificado.
+- Pruebas ARM64: 147/147, TypeScript, compilación web/Electron y regresión Electron C3 con MediaPipe, recuperación y paridad Canvas2D/WebGL2. La prueba de cadencia se ejecuta con `./node_modules/.bin/electron tests/electron/c3-runner.cjs --pacing` y dos superficies animadas. Se descarta la primera ventana de calentamiento. En dos ventanas de unos dos segundos, ambos backends dieron aproximadamente 30 fps y cero cuadros omitidos en 1920 × 1080 y 1080 × 1920. Promedios CPU de la corrida: WebGL2 0,52 ms horizontal y 0,25 ms vertical, Canvas2D 0,25 ms horizontal y 0,18 ms vertical.
+- Verificación en la aplicación instalada sobre WebGL2, salida 1080 × 1920: FaceTime, iPhone y micrófono en vivo, 30,0 fps, 0 cuadros omitidos y 0,13 ms CPU de media en la primera muestra. En la lectura siguiente el iPhone figuró desconectado. Esto deja pendiente una medición sostenida con ambas cámaras y la prueba de giro con señal activa.
+- Paquete ARM64 instalado en /Applications/Optica Studio.app, firma local ad hoc verificada y sin notarización. SHA-256 app.asar: d9109a19fd5687b25fc04925c3c3c07f1fd81f099556b60d8000b188c302a190. Se trasladó el bundle anterior a Papelera, se retiraron compilaciones temporales y se rotó el respaldo verificado del perfil.
+
+### Aceptación y siguiente paso
+
+1. Con FaceTime e iPhone como capas visibles y el proyecto en 1080p, abrir **Grabación → Laboratorio Experimental · Studio Engine → Ver diagnóstico**. Tomar muestras al comienzo y tras 30 segundos. Verificar dos cámaras vivas, salida fija y registrar FPS y cuadros omitidos de cada muestra.
+2. Girar el iPhone con Continuity Camera activa y seleccionar su capa desde **Estudio → Capas**. En el inspector **Óptica → Cámara física**, comparar dimensiones de señal y del lienzo. Si el iPhone se desconecta, registrar la desconexión por separado.
+3. Continuar CP-P03-D con el coste de filtros, recorte y composición a 1080p. Evaluar 4K aparte.

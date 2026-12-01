@@ -1458,6 +1458,59 @@ test('23. Ausencia de bucles de renderizado duplicados y respeto de FPS objetivo
   comp.dispose();
 });
 
+test('pacing holds 30 fps under display jitter and counts missed slots separately from manual renders', () => {
+  let clock = 0;
+  const backend = createSpyBackend();
+  const renderScene = backend.renderScene.bind(backend);
+  backend.renderScene = (plan) => {
+    renderScene(plan);
+    clock += 3;
+  };
+  const compositor = new ProgramCompositor({
+    surface: { width: 1920, height: 1080 },
+    customBackend: backend,
+    fps: 30,
+    now: () => clock,
+  });
+  compositor.setSceneData({
+    id: 'pacing', name: 'Pacing', backgroundColor: '#000',
+    transition: { type: 'cut', durationMs: 0 }, layers: [], audioSourceIds: [],
+    createdAt: 0, updatedAt: 0,
+  }, []);
+
+  compositor.step();
+  for (let refresh = 1; refresh <= 60; refresh += 1) {
+    clock = (refresh * 1000) / 60 + (refresh % 4 === 2 ? -0.3 : 0.2);
+    compositor.step();
+  }
+  const normal = compositor.getStats();
+  assert.equal(normal.effectiveFps, 30);
+  assert.equal(normal.pacingSample?.frames, 30);
+  assert.equal(normal.pacingSample.missedFrameSlots, 0);
+  assert.ok(normal.droppedOrSkippedTicks > 0);
+
+  clock = 1050;
+  compositor.renderFrameNow();
+  clock = 1080;
+  compositor.step(true);
+  for (let frame = 33; frame <= 60; frame += 1) {
+    clock = (frame * 1000) / 30 + 0.2;
+    compositor.step();
+  }
+  const stalled = compositor.getStats();
+  assert.equal(stalled.effectiveFps, 28);
+  assert.equal(stalled.pacingSample?.frames, 28);
+  assert.equal(stalled.pacingSample.missedFrameSlots, 2);
+  assert.equal(stalled.pacingSample.averageRenderMs, 3);
+  assert.equal(stalled.pacingSample.maxRenderMs, 3);
+  assert.equal(stalled.renderedFrames, 61);
+
+  compositor.setTargetFps(60);
+  assert.equal(compositor.getStats().pacingSample, null);
+  assert.equal(compositor.getStats().effectiveFps, 0);
+  compositor.dispose();
+});
+
 test('24. Gestión y recuperación ante pérdida del contexto gráfico WebGL2 (webglcontextlost / restored)', () => {
   const glMock = createMockWebgl2Surface(1920, 1080);
   const lostEvents: boolean[] = [];

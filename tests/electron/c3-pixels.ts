@@ -1,5 +1,5 @@
 import { applySubjectAlpha } from '../../src/utils/subjectMatte';
-import { ProgramCompositor } from '../../src/engine/programCompositor';
+import { ProgramCompositor, type CompositorPacingSample } from '../../src/engine/programCompositor';
 import { DEFAULT_LAYER_STYLE, DEFAULT_LAYER_TRANSFORM } from '../../src/engine/sceneEngine';
 import { ensureAiSegmenter, segmentSubjectWithAi, getAiVisionStatus, resetAiSegmentationTemporalBuffer, reportAiSegmentationFailure } from '../../src/utils/aiVision';
 import { renderCameraFrame } from '../../src/utils/canvasProcessor';
@@ -264,5 +264,97 @@ async function run(){
   results.push({ cpP03BBlendParity: blendCompareResults });
   return results;
 }
-(window as any).c3Run=run;
+async function measureTwoSourcePacing(width: number, height: number) {
+  const sources: StudioSource[] = [
+    { id: 'display', kind: 'window', name: 'Synthetic display', createdAt: 1, includeSystemAudio: false },
+    {
+      id: 'camera', kind: 'camera', name: 'Synthetic camera', createdAt: 1,
+      deviceId: '', preferredWidth: width, preferredHeight: height, preferredFps: 30,
+    },
+  ];
+  const scene: StudioScene = {
+    id: 'pacing', name: 'Two-source pacing', backgroundColor: '#000',
+    transition: { type: 'cut', durationMs: 0 }, audioSourceIds: [], createdAt: 1, updatedAt: 1,
+    layers: sources.map((source, zIndex) => ({
+      id: source.id, sourceId: source.id, name: source.name, zIndex,
+      visible: true, locked: false, overrideSourceProcessing: false,
+      transform: zIndex === 0 ? { ...DEFAULT_LAYER_TRANSFORM } : {
+        ...DEFAULT_LAYER_TRANSFORM, x: 0.68, y: 0.68, width: 0.29, height: 0.29,
+      },
+      style: { ...DEFAULT_LAYER_STYLE },
+    })),
+  };
+  const surfaces = sources.map(() => canvas(width, height));
+  const contexts = surfaces.map((surface) => surface.getContext('2d')!);
+  const results = [];
+
+  for (const backend of ['webgl2', 'canvas2d'] as const) {
+    const output = canvas(width, height);
+    document.body.append(output);
+    const compositor = new ProgramCompositor({
+      surface: output, width, height, fps: 30, preferredBackend: backend,
+    });
+    check(compositor.getBackendKind() === backend, 'Pacing backend unavailable: ' + backend);
+    compositor.setSceneData(scene, sources);
+    try {
+      const result = await new Promise<{
+        backend: typeof backend;
+        width: number;
+        height: number;
+        elapsedMs: number;
+        frames: number;
+        fps: number;
+        missedFrameSlots: number;
+        averageRenderMs: number;
+        maxRenderMs: number;
+      }>((resolve) => {
+        let frameVersion = 0;
+        const samples: Readonly<CompositorPacingSample>[] = [];
+        let lastSample: Readonly<CompositorPacingSample> | null = null;
+        const step = () => {
+          const didRender = compositor.step();
+          if (didRender || frameVersion === 0) {
+            frameVersion += 1;
+            contexts.forEach((context, index) => {
+              context.fillStyle = `hsl(${(frameVersion * 2 + index * 120) % 360} 50% 35%)`;
+              context.fillRect(0, 0, width, height);
+              compositor.setProcessedLayerSurface(sources[index].id, {
+                surface: surfaces[index], width, height, alphaMode: 'straight', frameVersion,
+              });
+            });
+          }
+          const { pacingSample } = compositor.getStats();
+          if (pacingSample && pacingSample !== lastSample) {
+            samples.push(pacingSample);
+            lastSample = pacingSample;
+          }
+          if (samples.length < 3) {
+            requestAnimationFrame(step);
+            return;
+          }
+          const measured = samples.slice(1);
+          const elapsedMs = measured.reduce((sum, sample) => sum + sample.elapsedMs, 0);
+          const frames = measured.reduce((sum, sample) => sum + sample.frames, 0);
+          resolve({
+            backend, width, height, elapsedMs, frames, fps: frames * 1000 / elapsedMs,
+            missedFrameSlots: measured.reduce((sum, sample) => sum + sample.missedFrameSlots, 0),
+            averageRenderMs: measured.reduce(
+              (sum, sample) => sum + sample.averageRenderMs * sample.frames, 0
+            ) / frames,
+            maxRenderMs: Math.max(...measured.map((sample) => sample.maxRenderMs)),
+          });
+        };
+        requestAnimationFrame(step);
+      });
+      results.push(result);
+    } finally {
+      compositor.dispose();
+      output.remove();
+    }
+  }
+  return results;
+}
+
+(window as any).c3Run = run;
+(window as any).measureTwoSourcePacing = measureTwoSourcePacing;
 

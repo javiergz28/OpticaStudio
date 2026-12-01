@@ -10,6 +10,7 @@ import {
   type ActiveTransitionState,
   type CompositorBackendKind,
   type CompositorFrameStats,
+  type CompositorPacingSample,
   type CompositorTargetFps,
   type FrameSchedulerAdapter,
   type LayerDiagnosticItem,
@@ -106,6 +107,7 @@ export interface StudioDiagnosticsSnapshot {
   activeTracksCount: number;
   targetFps: CompositorTargetFps;
   effectiveFps: number;
+  pacingSample: Readonly<CompositorPacingSample> | null;
   outputWidth: number;
   outputHeight: number;
   lastRenderDurationMs: number;
@@ -2909,6 +2911,7 @@ export class StudioCoordinator {
       activeTracksCount,
       targetFps: stats?.targetFps ?? this.targetFps,
       effectiveFps: stats?.effectiveFps ?? 0,
+      pacingSample: stats?.pacingSample ?? null,
       outputWidth: stats?.outputWidth ?? this.outputWidth,
       outputHeight: stats?.outputHeight ?? this.outputHeight,
       lastRenderDurationMs: stats?.lastRenderDurationMs ?? 0,

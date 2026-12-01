@@ -11,13 +11,23 @@ const server=http.createServer((req,res)=>{
  if(!p.startsWith(path.join(root,'public')+path.sep)||!fs.existsSync(p)){res.writeHead(404);res.end();return}
  res.setHeader('Content-Type',p.endsWith('.wasm')?'application/wasm':p.endsWith('.js')?'application/javascript':'application/octet-stream');fs.createReadStream(p).pipe(res);
 });
-app.setPath('userData',fs.mkdtempSync(path.join(require('node:os').tmpdir(),'optica-c3-test-')));
+const pacing=process.argv.includes('--pacing');
+const profile=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'optica-c3-test-'));
+app.setPath('userData',profile);
+process.on('exit',()=>fs.rmSync(profile,{recursive:true,force:true}));
 app.whenReady().then(async()=>{
  server.listen(0,'127.0.0.1'); await new Promise(r=>server.once('listening',r));
- const win=new BrowserWindow({show:false,webPreferences:{contextIsolation:true,nodeIntegration:false}});
+ const win=new BrowserWindow({show:false,webPreferences:{contextIsolation:true,nodeIntegration:false,backgroundThrottling:!pacing}});
  win.webContents.session.setPermissionRequestHandler((_w,_p,cb)=>cb(false));
  win.webContents.session.webRequest.onBeforeRequest({urls:['https://*/*','http://*/*']},(d,cb)=>cb({cancel:!d.url.startsWith('http://127.0.0.1:')}));
- try{await win.loadURL('http://127.0.0.1:'+server.address().port);const result=await win.webContents.executeJavaScript('window.c3Run()');console.log('C3 ELECTRON PASS',JSON.stringify(result));win.destroy();server.close();app.exit(0)}
+ try{await win.loadURL('http://127.0.0.1:'+server.address().port);const result=await win.webContents.executeJavaScript('window.c3Run()');console.log('C3 ELECTRON PASS',JSON.stringify(result));
+ if(pacing) {
+   const pacingSamples=await win.webContents.executeJavaScript(
+     '(async()=>[...await window.measureTwoSourcePacing(1920,1080),...await window.measureTwoSourcePacing(1080,1920)])()'
+   );
+   console.log('C2 ELECTRON PACING',JSON.stringify(pacingSamples));
+ }
+ win.destroy();server.close();app.exit(0)}
  catch(e){console.error('C3 ELECTRON FAIL',e);win.destroy();server.close();app.exit(1)}
 });
 setTimeout(()=>{console.error('C3 ELECTRON TIMEOUT');app.exit(2)},60000).unref();
