@@ -2,7 +2,7 @@ import { applySubjectAlpha } from '../../src/utils/subjectMatte';
 import { ProgramCompositor, type CompositorPacingSample } from '../../src/engine/programCompositor';
 import { DEFAULT_LAYER_STYLE, DEFAULT_LAYER_TRANSFORM } from '../../src/engine/sceneEngine';
 import { ensureAiSegmenter, segmentSubjectWithAi, getAiVisionStatus, resetAiSegmentationTemporalBuffer, reportAiSegmentationFailure } from '../../src/utils/aiVision';
-import { renderCameraFrame } from '../../src/utils/canvasProcessor';
+import { createCanvasProcessingContext, renderCameraFrame, type RenderPipelineOptions } from '../../src/utils/canvasProcessor';
 import { DEFAULT_ADJUSTMENTS, DEFAULT_BACKGROUND_SETTINGS, DEFAULT_FOCUS_SETTINGS, DEFAULT_STABILIZATION_SETTINGS } from '../../src/types/camera';
 import type { SceneLayer, StudioScene, StudioSource } from '../../src/types/studio';
 const W=96,H=64;
@@ -55,6 +55,21 @@ async function run(){
   const raw=canvas(320,180);const rc=raw.getContext('2d')!;rc.fillStyle='#2468ac';rc.fillRect(0,0,320,180);
   const proc=canvas(320,180);const pc=proc.getContext('2d')!;
   const opts={width:320,height:180,mirror:false,flipVertical:false,fitMode:'cover' as const,zoom:1,panX:0,panY:0,filterId:'none' as const,effectId:'none' as const,adjustments:DEFAULT_ADJUSTMENTS,focus:DEFAULT_FOCUS_SETTINGS,stabilization:DEFAULT_STABILIZATION_SETTINGS,background:{...DEFAULT_BACKGROUND_SETTINGS,mode:'transparent' as const},branding:{showTimestamp:false,showLowerThird:false,lowerThirdName:'',lowerThirdTitle:'',cinemaFrame:false},abSplitEnabled:false,abSplitPosition:.5,cameraOnlyAlpha:true};
+  // An asymmetric frame verifies the exact correction used by the Studio camera pipeline.
+  const rotated = canvas(180, 320);
+  rc.fillStyle = '#ef0000';
+  rc.fillRect(0, 0, 160, 180);
+  rc.fillStyle = '#0000ef';
+  rc.fillRect(160, 0, 160, 180);
+  renderCameraFrame(rotated.getContext('2d')!, raw, 320, 180, {
+    ...opts, width: 180, height: 320, rotation: 90, fitMode: 'contain',
+    background: DEFAULT_BACKGROUND_SETTINGS,
+  });
+  check(close(pixel(rotated, 90, 30), [239, 0, 0, 255]), '90° correction top');
+  check(close(pixel(rotated, 90, 290), [0, 0, 239, 255]), '90° correction bottom');
+  rc.fillStyle = '#2468ac';
+  rc.fillRect(0, 0, 320, 180);
+
   const initial=renderCameraFrame(pc,raw,320,180,opts);
   check(initial===false,'loading must not claim alpha');
   check(pixel(proc,160,90)[3]===255,'loading retains original');
@@ -264,7 +279,7 @@ async function run(){
   results.push({ cpP03BBlendParity: blendCompareResults });
   return results;
 }
-async function measureTwoSourcePacing(width: number, height: number) {
+async function measureTwoSourcePacing(width: number, height: number, filtered = false) {
   const sources: StudioSource[] = [
     { id: 'display', kind: 'window', name: 'Synthetic display', createdAt: 1, includeSystemAudio: false },
     {
@@ -280,12 +295,24 @@ async function measureTwoSourcePacing(width: number, height: number) {
       visible: true, locked: false, overrideSourceProcessing: false,
       transform: zIndex === 0 ? { ...DEFAULT_LAYER_TRANSFORM } : {
         ...DEFAULT_LAYER_TRANSFORM, x: 0.68, y: 0.68, width: 0.29, height: 0.29,
+        crop: filtered ? { left: 0.08, right: 0.08, top: 0.05, bottom: 0.05 } : DEFAULT_LAYER_TRANSFORM.crop,
       },
       style: { ...DEFAULT_LAYER_STYLE },
     })),
   };
   const surfaces = sources.map(() => canvas(width, height));
   const contexts = surfaces.map((surface) => surface.getContext('2d')!);
+  const processedCamera = canvas(width, height);
+  const processedContext = processedCamera.getContext('2d')!;
+  const cameraPipeline = createCanvasProcessingContext("pacing-camera");
+  const cameraOptions: RenderPipelineOptions = {
+    width, height, mirror: false, flipVertical: false, fitMode: 'contain', zoom: 1, panX: 0, panY: 0,
+    filterId: 'ig-clarendon', effectId: 'none', adjustments: DEFAULT_ADJUSTMENTS,
+    focus: DEFAULT_FOCUS_SETTINGS, stabilization: DEFAULT_STABILIZATION_SETTINGS,
+    background: DEFAULT_BACKGROUND_SETTINGS,
+    branding: { showTimestamp: false, showLowerThird: false, lowerThirdName: '', lowerThirdTitle: '', cinemaFrame: false },
+    abSplitEnabled: false, abSplitPosition: 0.5,
+  };
   const results = [];
 
   for (const backend of ['webgl2', 'canvas2d'] as const) {
@@ -307,8 +334,14 @@ async function measureTwoSourcePacing(width: number, height: number) {
         missedFrameSlots: number;
         averageRenderMs: number;
         maxRenderMs: number;
+        filterFrames: number;
+        averageFilterMs: number;
+        maxFilterMs: number;
       }>((resolve) => {
         let frameVersion = 0;
+        let filterFrames = 0;
+        let totalFilterMs = 0;
+        let maxFilterMs = 0;
         const samples: Readonly<CompositorPacingSample>[] = [];
         let lastSample: Readonly<CompositorPacingSample> | null = null;
         const step = () => {
@@ -318,8 +351,20 @@ async function measureTwoSourcePacing(width: number, height: number) {
             contexts.forEach((context, index) => {
               context.fillStyle = `hsl(${(frameVersion * 2 + index * 120) % 360} 50% 35%)`;
               context.fillRect(0, 0, width, height);
+              let surface = surfaces[index];
+              if (filtered && sources[index].kind === 'camera') {
+                const start = performance.now();
+                renderCameraFrame(processedContext, surface, width, height, cameraOptions, null, undefined, null, cameraPipeline);
+                if (samples.length > 0) {
+                  const elapsed = performance.now() - start;
+                  filterFrames += 1;
+                  totalFilterMs += elapsed;
+                  maxFilterMs = Math.max(maxFilterMs, elapsed);
+                }
+                surface = processedCamera;
+              }
               compositor.setProcessedLayerSurface(sources[index].id, {
-                surface: surfaces[index], width, height, alphaMode: 'straight', frameVersion,
+                surface, width, height, alphaMode: 'straight', frameVersion,
               });
             });
           }
@@ -342,6 +387,8 @@ async function measureTwoSourcePacing(width: number, height: number) {
               (sum, sample) => sum + sample.averageRenderMs * sample.frames, 0
             ) / frames,
             maxRenderMs: Math.max(...measured.map((sample) => sample.maxRenderMs)),
+            filterFrames, averageFilterMs: filterFrames > 0 ? totalFilterMs / filterFrames : 0,
+            maxFilterMs,
           });
         };
         requestAnimationFrame(step);

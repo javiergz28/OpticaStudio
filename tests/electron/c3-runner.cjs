@@ -11,7 +11,8 @@ const server=http.createServer((req,res)=>{
  if(!p.startsWith(path.join(root,'public')+path.sep)||!fs.existsSync(p)){res.writeHead(404);res.end();return}
  res.setHeader('Content-Type',p.endsWith('.wasm')?'application/wasm':p.endsWith('.js')?'application/javascript':'application/octet-stream');fs.createReadStream(p).pipe(res);
 });
-const pacing=process.argv.includes('--pacing');
+const filteredPacing=process.argv.includes('--filtered-pacing');
+const pacing=filteredPacing||process.argv.includes('--pacing');
 const profile=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'optica-c3-test-'));
 app.setPath('userData',profile);
 process.on('exit',()=>fs.rmSync(profile,{recursive:true,force:true}));
@@ -23,9 +24,9 @@ app.whenReady().then(async()=>{
  try{await win.loadURL('http://127.0.0.1:'+server.address().port);const result=await win.webContents.executeJavaScript('window.c3Run()');console.log('C3 ELECTRON PASS',JSON.stringify(result));
  if(pacing) {
    const pacingSamples=await win.webContents.executeJavaScript(
-     '(async()=>[...await window.measureTwoSourcePacing(1920,1080),...await window.measureTwoSourcePacing(1080,1920)])()'
+     `(async()=>[...await window.measureTwoSourcePacing(1920,1080,${filteredPacing}),...await window.measureTwoSourcePacing(1080,1920,${filteredPacing})])()`
    );
-   console.log('C2 ELECTRON PACING',JSON.stringify(pacingSamples));
+   console.log(filteredPacing ? 'CP-P03-D FILTER PACING' : 'C2 ELECTRON PACING',JSON.stringify(pacingSamples));
  }
  win.destroy();server.close();app.exit(0)}
  catch(e){console.error('C3 ELECTRON FAIL',e);win.destroy();server.close();app.exit(1)}
