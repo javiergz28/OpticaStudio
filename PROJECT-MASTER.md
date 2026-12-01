@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** El usuario validó la eliminación de fuentes de CP-P03-C1. CP-P03-C2 instalado y verificado técnicamente a 1080p con 147 pruebas. Pendiente prueba sostenida y giro físico del iPhone con Continuity Camera.
+> **Estado actual:** El usuario validó la eliminación de fuentes de CP-P03-C1. CP-P03-C2 instalado y verificado técnicamente a 1080p con 147 pruebas (pendiente prueba sostenida 30s y giro físico del iPhone con Continuity Camera). **CP-P03-C3 (Barra inferior adaptable)** listo para revisión cruzada desde AI Studio; **CP-P03-D** aún sin iniciar.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -1132,3 +1132,76 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 1. Con FaceTime e iPhone como capas visibles y el proyecto en 1080p, abrir **Grabación → Laboratorio Experimental · Studio Engine → Ver diagnóstico**. Tomar muestras al comienzo y tras 30 segundos. Verificar dos cámaras vivas, salida fija y registrar FPS y cuadros omitidos de cada muestra.
 2. Girar el iPhone con Continuity Camera activa y seleccionar su capa desde **Estudio → Capas**. En el inspector **Óptica → Cámara física**, comparar dimensiones de señal y del lienzo. Si el iPhone se desconecta, registrar la desconexión por separado.
 3. Continuar CP-P03-D con el coste de filtros, recorte y composición a 1080p. Evaluar 4K aparte.
+
+---
+
+## 20. `CP-P03-C3` — Barra inferior adaptable (`CameraViewport` · estado: instalado para validación en Mac)
+
+### 20.1 Diagnóstico de causa raíz
+
+- **Causa confirmada del solapamiento observado en Mac ARM64** (Studio Engine, **Grabación**, escena `Tutorial IA (PiP)`, lienzo `1080×1920`):
+  1. `CameraViewport.tsx` delegaba el layout de la barra inferior a `@container stage` (`660px`, `760px`, `920px` en `src/index.css`) manteniendo un bloque central monolítico con `shrink-0` (`~685–755px` al aparecer las etiquetas `Enfoque` y `Flotante` a partir de `660px`) más la tira de capturas recientes/Galería a `920px` (`~185px`).
+  2. El grupo izquierdo de metadatos (`.stage-meta-group`) solo aparecía desde `760px` con `min-w-0 shrink` pero **sin `overflow-hidden`** y con un `<select>` de cámara sin `min-w-0` ni envoltorio truncable (`FaceTime HD Camera` + botón refresco + `1920×1080` + vúmetro `w-12` ≈ `220–290px`).
+  3. Entre `760px` y `~1080px` (escenario comprimido al abrir/ajustar panel izquierdo e inspector derecho), Flexbox encogía `.stage-meta-group` a `0–60px` mientras sus hijos pintaban fuera de la caja, superponiéndose directamente sobre `Espejo`, `90°`, `Congelar`, `Enfoque`, `EIS` y `AF`. Por debajo de `760px`, la media query ocultaba por completo `.stage-meta-group` (`display: none`) y la clase `overflow-x-auto` recortaba controles esenciales.
+  4. Los popovers del dock (`Fuentes compartidas`) usaban `w-[min(92vw,360px)]`, pudiendo invadir paneles laterales en anchos intermedios, y el handler global de teclado en `App.tsx` podía disparar `Space`/deselección aunque un diálogo de la barra hubiera consumido `Escape`.
+
+### 20.2 Alcance e implementación (`CP-P03-C3`)
+
+- **`src/components/dockLayout.ts`** *(nuevo)*:
+  - Planificador determinista `computeBottomDockLayout(stageWidthPx)` medido sobre el ancho efectivo del contenedor `.stage-container` (vía `useLayoutEffect` + `ResizeObserver` en `CameraViewport`), con presupuestos no solapados por tramo:
+    - `full` (`>= 1400px`): metadatos completos (`metaMaxWidthPx: 330`), barra óptica completa con etiqueta `Enfoque`, Zoom, `Compartir pantalla`, `Flotante`, 3 miniaturas y `Galería`.
+    - `comfortable` (`1040–1399px`): barra óptica compacta (`90°`/`EIS`/`AF`, `Enfoque` solo icono), Zoom, `Flotante` icono y `Galería` (`Compartir pantalla` desde `1200px`, `Pantalla` en `1040–1199px`, 2 miniaturas desde `1240px`).
+    - `medium` (`820–1039px`): 6 iconos ópticos accesibles en barra, `Pantalla`, botón **«Más controles»** (`Más` en `< 900px`) que agrupa Zoom, `Flotante`, `Galería` y miniaturas recientes.
+    - `compact` (`560–819px`): metadatos visibles con truncado seguro y vúmetro compacto + **«Más controles»** (óptica + Zoom + `Flotante` + `Galería` + miniaturas) + acceso directo a **Foto**, **Pantalla** (icono `< 660px`, texto `>= 660px`) y **Grabar** (o **Pausar/Reanudar + Detener** durante grabación).
+    - `narrow` (`< 560px`): modo apilado en 2 filas flexibles (`stacked: true`, fila 2 con `flex-wrap`) sin scroll horizontal ni ocultación de metadatos o controles esenciales.
+- **`src/components/CameraViewport.tsx`**:
+  - Sustituye `overflow-x-auto` y la ocultación de metadatos por `overflow-hidden`, envoltorio `min-w-0 flex-1 max-w-[164px]` en `<select>`, preservando selector de cámara, refresco, **Reintentar** (cuando `!live`), resolución y vúmetro accesibles en todo ancho.
+  - Integra el diálogo **«Más controles»** (`role="dialog"`, `aria-haspopup="dialog"`, `aria-expanded`, apertura mutuamente excluyente con **Fuentes compartidas**, cierre automático en Modo Cine/Galería/ensanchamiento, anclaje relativo al ancho y altura del escenario con `w-[min(calc(100%-1rem),348px)]` y `w-[min(calc(100%-1rem),360px)]`, foco inicial al abrir y cierre por `Escape` en fase de captura con retorno del foco al disparador).
+  - Reutiliza íntegramente `GlassButton`, `GlassIconButton`, `GlassTooltip` y `glassMaterialClass('dense')`, manteniendo intactos `ProgramCanvas`, grabación, selector de cámaras B1 y gestión de fuentes C1.
+- **`src/index.css`**:
+  - Mantiene `container-type: inline-size; container-name: stage;` en `.stage-container` y retira las reglas `@container stage` heredadas de `660px` / `760px` / `920px` (`.stage-meta-group`, `.stage-recent-strip`, `.stage-pip-label`).
+- **`src/App.tsx`**:
+  - Respeta `e.defaultPrevented` y diálogos abiertos (`[role="dialog"]`) en el listener global de teclado para que `Escape`/`Space` en popovers del dock no disparen foto ni deseleccionen capa; pasa el `sensorSize` real de Studio Engine (`studioCameraUi?.sensorSize`) al dock de `CameraViewport`.
+- **`tests/dockLayout.test.ts`** *(nuevo)*:
+  - Valida presupuestos no solapados y umbrales (`320px` a `1600px`), render SSR real (`renderToStaticMarkup`) de `<CameraViewport>` en la matriz completa (`380`, `559`, `660`, `697`, `820`, `925`, `1040`, `1400`), ausencia de `overflow-x-auto`, visibilidad continua de cámara/resolución/vúmetro/`Foto`/`Compartir pantalla`/`Grabar`, estados de `Reintentar`, resolución vertical `(V)`, grabación (`Pausar`/`Detener`), Modo Cine y limpieza CSS.
+
+### 20.3 Archivos modificados y resultados de verificación (contenedor Linux AI Studio)
+
+- **Archivos creados/modificados:** `src/components/dockLayout.ts`, `src/components/CameraViewport.tsx`, `src/index.css`, `src/App.tsx`, `tests/dockLayout.test.ts`, `PROJECT-MASTER.md`.
+- **Archivos protegidos:** la exportación de AI Studio incluyó un cambio adicional en `package-lock.json`. La revisión en Mac conservó el archivo de `dev` e incorporó únicamente los seis archivos de C3. `package.json`, los recursos protegidos y `main` quedaron intactos. `CP-P03-D` sigue pendiente.
+- **Comprobaciones ejecutadas tras la edición:**
+  - `npm test` (`tsx --test tests/*.test.ts`): **151/151 pruebas superadas** (`147` base de `C2` + `4` nuevas en `tests/dockLayout.test.ts` cubriendo `computeBottomDockLayout` y render SSR `renderToStaticMarkup` de `CameraViewport`).
+  - `npm run lint` (`tsc --noEmit && tsc -p electron/tsconfig.json --noEmit`): **0 errores**.
+  - `npm run build && node scripts/build-electron.mjs`: compilación Web (`dist/`) y Electron (`dist-electron/`) sin errores; sin archivos `*sync*` ni de prueba en `public/` o `dist/`.
+- **Bloqueos / limitaciones honestas del entorno contenedor Linux:**
+  - **Renderizado visual en vivo / capturas Chromium/Electron bloqueados aquí:** no existe `playwright`, `chrome`, servidor gráfico X11/Xvfb ni la librería compartida `libgtk-3.so.0` necesaria para arrancar el binario de Electron en este sandbox (`error while loading shared libraries: libgtk-3.so.0`), por lo que la geometría en pantalla y las capturas visuales quedan pendientes de inspección física en macOS ARM64.
+  - **Hardware Continuity Camera / Apple Silicon:** sigue pendiente la validación física de C2 (muestra inicial y tras 30 s con FaceTime + iPhone activos y giro físico de iPhone con señal viva), así como verificar visualmente el layout en Electron real antes de aprobar `CP-P03-C3`.
+  - **Git en sandbox:** el workspace del editor no incluye carpeta `.git`; la sincronización hacia `javiergz28/OpticaStudio` rama `dev` (desde `2ca700576e78b7cb8eb26cee8cf56d346d12d3ca`) y la revisión de diff se realizan desde el entorno Mac `OpticaStudio-DEV-SHARED` / revisión cruzada.
+
+### 20.4 Matriz visual y checklist de validación en Mac ARM64 + revisión cruzada (`CP-P03-C3`)
+
+1. **Verificación técnica previa en `~/Documents/GitHub/OpticaStudio-DEV-SHARED` (rama `dev`, base `2ca7005`):**
+   - Comprobar `git status`, integrar cambios de `CP-P03-C3` revisando que `package-lock.json`, iconos y permisos ejecutables no sufran cambios ajenos.
+   - Ejecutar `npm test && npm run lint && npm run desktop:build && ./node_modules/.bin/electron tests/electron/c3-runner.cjs && ./node_modules/.bin/electron tests/electron/c3-runner.cjs --pacing`.
+   - Resultado esperado: **151/151** pruebas superadas, `0` errores TypeScript, `C3 ELECTRON PASS` y cadencia `--pacing` estable (~30 fps / 0 cuadros omitidos a 1080p).
+2. **Matriz visual del dock inferior en Electron real (Estudio Engine · `Grabación` y `Estudio`, escena `Tutorial IA (PiP)` `1080×1920` y `1920×1080`):**
+   - **Panel izquierdo abierto (`240px` y `380px` arrastrando el divisor) + Inspector derecho abierto (`1280×800` y `1440×900`):** el dock entra en `compact` (`~697–819px`); selector FaceTime trunca limpiamente dentro de `dock-metadata-group`, **Refrescar**, resolución y vúmetro permanecen visibles sin tocar ni solaparse con **Más controles**, **Foto**, **Pantalla** ni **Grabar**.
+   - **Panel izquierdo colapsado + Inspector derecho abierto (`~925px`):** entra en `medium`; los 6 iconos ópticos, **Más controles**, **Foto**, **Pantalla** y **Grabar** permanecen visibles en una fila sin solapar la cámara ni la resolución.
+   - **Ambos paneles colapsados en ventana ancha (`>= 1040px` y `>= 1400px`):** el dock escala a `comfortable`/`full` mostrando controles ópticos, Zoom, **Flotante**, **Galería** y miniaturas recientes sin solapes.
+   - **Ventana muy estrecha (`< 560px`):** cambia a `narrow` (2 filas limpias), sin barras de scroll horizontales ni recorte de botones esenciales.
+3. **Interacción, accesibilidad y estados en vivo:**
+   - Abrir **«Más controles»** (`click` o teclado): verificar que **Espejo**, **Rotar 90°**, **Congelar**, **Área enfoque**, **EIS**, **AF/MF**, **Zoom**, **Flotante**, **Galería** y miniaturas caben dentro del escenario sin invadir paneles laterales ni exceder el alto disponible; pulsar `Escape` cierra el popover y devuelve el foco al botón **Más controles** sin deseleccionar la capa ni disparar Foto. Repetir con **Fuentes compartidas** (ambos popovers se cierran mutuamente al alternar).
+   - Iniciar grabación (**Grabar**) en anchos estrechos (`< 560px`, `~697px`, `~925px`): **Pausar/Reanudar** y **Detener**, además de **Foto** y **Pantalla**, siguen visibles y clicables en todo momento.
+   - Comprobar nombres largos de cámara (`Cámara de Continuity (iPhone ...)`), estado **Reintentar** con cámara desconectada, Modo Cine (`C`) y regresión **C1** (**Estudio → Fuentes / Capas → + Añadir** y confirmación segura al eliminar).
+4. **Regla de cierre antes de `CP-P03-D`:**
+   - Una vez superada esta matriz y los pendientes hardware de C2 (muestra inicial + 30 s + giro físico de Continuity Camera) con paquete único ARM64 en `/Applications/Optica Studio.app`, marcar `CP-P03-C3` como aprobado en `PROJECT-MASTER.md` y solo entonces iniciar `CP-P03-D`.
+
+
+### 20.5 Revisión técnica e instalación en Mac ARM64 (2026-12-01)
+
+- Base de revisión `2ca700576e78b7cb8eb26cee8cf56d346d12d3ca`. Candidato en `review/cp-p03-c3`, pendiente de validación física y aceptación de Javier antes de integrar en `dev`.
+- **Mac ARM64:** 151/151 pruebas, TypeScript sin errores, compilación web/Electron y empaquetado ARM64 correctos. El compositor pasó regresión de MediaPipe, recuperación y paridad. La prueba sintética de cadencia dio aproximadamente 30 fps y cero cuadros omitidos en 1920 × 1080 y 1080 × 1920 con Canvas2D y WebGL2.
+- **Geometría en Electron con señal simulada:** anchos de ventana 768, 960, 1100, 1280, 1440, 1680 y 1900 px. Ancho efectivo del escenario 768, 692, 832, 593, 714, 932 y 1152 px, respectivamente. Los botones y selectores visibles quedaron dentro de la barra. Foto, Pantalla y Grabar estuvieron disponibles en los siete casos. Escape cerró «Más controles» y devolvió el foco. Los extremos de ancho se cubrieron con pruebas estáticas de planificación y renderizado.
+- **App instalada:** arranque desde `/Applications/Optica Studio.app`. Se comprobó el menú «Más controles», su cierre por Escape y la disponibilidad de los controles esenciales al colapsar el panel izquierdo. Se restauró el panel y la galería mostraba tres elementos. Firma local verificada. SHA-256 de `app.asar`: `9d165ee71d696cb3473800ab35db1f614110a1a697c99621a007617645015eb6`.
+- **Sustitución:** retirado el bundle C2 regenerable (293 MiB medidos con `du`). Se conservó el perfil activo y se rotó el respaldo verificado `OpticaStudio-Backups/Perfil-anterior`. El registro de macOS conserva referencias históricas a la Papelera. Se retiraron la exportación ZIP de C3 y los compilados y temporales regenerables de esta revisión.
+- **Pendiente físico:** validar con FaceTime e iPhone activos, medir cadencia al inicio y a los 30 segundos, girar el iPhone observando resolución y orientación, y comprobar una grabación real con el panel abierto y cerrado. Seguir con CP-P03-D tras la aceptación.

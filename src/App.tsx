@@ -2949,7 +2949,9 @@ export default function App() {
   // Keyboard shortcuts (Space, R, M, F, G, L, H, C, Escape, Arrow nudges for Studio camera layer)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
+      if (e.defaultPrevented) return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       if (
@@ -3029,6 +3031,7 @@ export default function App() {
       }
 
       if (e.code === 'Space') {
+        if (targetEl?.closest?.('[role="dialog"]')) return;
         e.preventDefault();
         triggerPhotoCapture();
       } else if (e.key.toLowerCase() === 'r') {
@@ -3373,7 +3376,11 @@ export default function App() {
           aspectRatio={aspectRatio}
           resolutionWidth={studioEngine.engineMode === 'studio' ? studioEngine.outputWidth : dims.w}
           resolutionHeight={studioEngine.engineMode === 'studio' ? studioEngine.outputHeight : dims.h}
-          sensorSize={sensorSize}
+          sensorSize={
+            studioEngine.engineMode === 'studio'
+              ? (studioCameraUi?.sensorSize ?? { w: 0, h: 0 })
+              : sensorSize
+          }
           cameraStatus={effectiveCameraStatus}
           cameraLabel={effectiveCameraLabel}
           videoDevices={videoDevices}

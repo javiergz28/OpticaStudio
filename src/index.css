@@ -292,40 +292,10 @@ html[data-low-cost='true'] .studio-sidebar-drawer {
   background: var(--divider-line);
 }
 
-/* Container Queries para adaptación real del escenario y barra inferior */
+/* Contexto de contenedor para escenario y dock inferior adaptable (CP-P03-C3) */
 .stage-container {
   container-type: inline-size;
   container-name: stage;
-}
-
-.stage-meta-group {
-  display: none;
-}
-
-.stage-recent-strip {
-  display: none;
-}
-
-.stage-pip-label {
-  display: none;
-}
-
-@container stage (min-width: 660px) {
-  .stage-pip-label {
-    display: inline;
-  }
-}
-
-@container stage (min-width: 760px) {
-  .stage-meta-group {
-    display: flex;
-  }
-}
-
-@container stage (min-width: 920px) {
-  .stage-recent-strip {
-    display: flex;
-  }
 }
 
 /* Apple Pro Capsule Slider */
