@@ -12,8 +12,9 @@ const { buildSync } = require('esbuild');
 const root = path.resolve(__dirname, '../..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'optica-reopen-'));
 const onlyRestore = process.argv.includes('--restore-only');
+const pacing = process.argv.includes('--measure-pacing');
 app.setPath('userData', path.join(temp, 'profile'));
-app.commandLine.appendSwitch('use-fake-device-for-media-stream');
+app.commandLine.appendSwitch('use-fake-device-for-media-stream', pacing ? 'fps=30' : '');
 app.commandLine.appendSwitch('use-fake-ui-for-media-stream');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 process.on('exit', () => fs.rmSync(temp, { recursive: true, force: true }));
@@ -32,6 +33,12 @@ async function run() {
   assert.ok(fs.existsSync(path.join(root, 'dist/index.html')), 'Ejecutar npm run build');
   const site = express();
   site.get('/seed', (_req, res) => res.type('html').send('<title>QA</title>'));
+  if (pacing) {
+    const html = fs.readFileSync(path.join(root, 'dist/index.html'), 'utf8')
+      .replace('<head>', '<head><script src="/qa-recording-pacing.js"></script>');
+    site.get('/', (_req, res) => res.type('html').send(html));
+    site.get('/qa-recording-pacing.js', (_req, res) => res.sendFile(path.join(__dirname, 'recording-pacing.js')));
+  }
   site.use(express.static(path.join(root, 'dist')));
   const server = site.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
@@ -70,7 +77,7 @@ async function run() {
     }
     await waitFor(() => evaluate(selectedAspect), 'selector de aspecto');
     await waitFor(() => evaluate(`[...document.querySelectorAll('canvas')].some(c => c.width === 720 && c.height === 1280)`), 'visor 720 × 1280');
-    assert.equal(await evaluate(selectedAspect), '9:16', 'El selector debe reflejar el proyecto reabierto');
+    await waitFor(() => evaluate(selectedAspect).then(value => value === '9:16'), 'el selector debe reflejar el proyecto vertical reabierto');
     const profile = await evaluate('window.readProfile()');
     assert.equal(profile.resolutionPreset, '720p');
     assert.equal(profile.aspectRatio, '9:16');
@@ -85,7 +92,15 @@ async function run() {
     const record = label => `document.querySelector('button[aria-label="${label}"]')`;
     await evaluate(record('Iniciar grabación') + '.click()');
     await waitFor(() => evaluate(record('Detener grabación') + ' !== null'), 'grabación activa');
+    if (pacing) await evaluate('window.startRecordingSample()');
     await delay(31000);
+    if (pacing) {
+      const sample = await evaluate('window.endRecordingSample()');
+      console.log('TRACK SAMPLES', JSON.stringify(sample));
+      for (const stage of ['entrada', 'salida']) {
+        assert.ok(sample.tracks.some(track => track.stage === stage && track.frames > 0 && !track.error), stage);
+      }
+    }
     await evaluate(record('Detener grabación') + '.click()');
     await waitFor(() => evaluate('(async () => (window.items = await window.readVideos()).length === 1)()'), 'video guardado');
     const video = await evaluate(`(async () => {

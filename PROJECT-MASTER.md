@@ -1,6 +1,6 @@
 # PROJECT MASTER — ÓPTICA STUDIO PRO
 
-> **Estado actual:** CP-P03-C3 disponible para validación física. El candidato `review/cp-p03-c3-camera` corrige el encuadre inicial del iPhone y el giro de la cámara activa. CP-P03-D inició con una medición reproducible de filtro y recorte a 1080p.
+> **Estado actual:** CP-P03-C3 disponible para validación física. El candidato `review/cp-p03-c3-camera` corrige el encuadre inicial del iPhone y el giro de la cámara activa. CP-P03-D sigue abierto. Se verificaron la reapertura y una grabación vertical de 31 s con dispositivos sintéticos en macOS. Resultados y orden de trabajo en la sección 23.
 > **Repositorio maestro:** `https://github.com/javiergz28/OpticaStudio`
 > **Commit base consolidado:** `28f38e640ebc8fa1c04ca968268dbbc2487d8702`
 > **Plataforma prioritaria:** macOS Apple Silicon (ARM64) vía Electron + compatibilidad web operativa en Google AI Studio desde el mismo código fuente.
@@ -1242,3 +1242,29 @@ Implementado sobre la base consolidada `javiergz28/OpticaStudio` rama `dev` (com
 | Canvas2D | 1080 × 1920 | 29,95 | 0 | 0,120 / 0,2 | 0,083 / 0,2 |
 
 - La prueba filtrada usa superficies sintéticas a tamaño de salida y el renderizador de cámara directamente. Queda pendiente medir la ruta completa con resolver de contextos, segmentación, pantalla compartida y grabación, así como el giro físico. Se conserva el encuadre completo aun si la señal de entrada es horizontal.
+
+
+## 23. CP-P03-D — Reapertura y grabación vertical en Electron (2026-12-02)
+
+El candidato de aplicación `8b840fc` reproduce y corrige una incoherencia del inspector. Con una preferencia Legacy en 1080p horizontal y un proyecto Studio guardado en 720p vertical, el selector mostraba 16:9 aunque el lienzo ya tenía 720 × 1280 píxeles. Studio ahora lee el formato y la resolución del perfil del proyecto. Legacy mantiene sus preferencias. La prueba cambia 9:16 → 1:1 → 9:16, comprueba que se guarde cada selección y graba desde el botón de la aplicación.
+
+| Prueba en macOS ARM64 | Resultado |
+| --- | --- |
+| Reapertura, grabación y reproducción desde la galería de prueba | MP4, H.264 y AAC, 720 × 1280, 31,015 s, 602 fotogramas (19,41 fps medios) |
+| Segunda corrida con cámara sintética solicitada a 30 fps | En 31,007 s los lectores independientes contaron 649 cuadros de entrada y 568 en la pista de salida. El archivo contenía 596 cuadros en 31,058 s (19,19 fps medios). Los lectores pueden omitir cuadros y sus ventanas difieren de la del MP4. Estos recuentos no miden pérdidas individuales del codificador. |
+| Filtro Clarendon y recorte geométrico de dos superficies sintéticas | WebGL2 y Canvas2D, 1080p horizontal y vertical, 29,94–30,01 fps y cero intervalos omitidos en las ventanas cortas del compositor |
+| Regresión | 152/152 pruebas de Node, TypeScript, compilación web/Electron y firma local ARM64. La prueba de píxeles de Electron pasó. |
+
+Para repetir en el único DEV, ejecutar `npm run build` y luego `./node_modules/.bin/electron tests/electron/recording-reopen.cjs`. La opción `--restore-only` verifica el formato. Para medir pistas y contar cuadros del archivo, definir `OPTICA_FFPROBE` con la ruta local a ffprobe y añadir `--measure-pacing`. Electron usa un perfil temporal, fuentes ficticias de Chromium y un servidor local. Las grabaciones de prueba quedan fuera de la galería del usuario.
+
+**Instalación comprobada.** Paquete en `/Applications/Optica Studio.app`, SHA-256 de app.asar `a94cd712b3d3f7c6f63aadc12db7f84fc1e5df92a20bf5369473a34a87341da5`. Se comparó el respaldo con el perfil cerrado, se sustituyó el paquete y se verificó su arranque. Se retiró el bundle anterior, se rotó el respaldo único y se preservaron los siete elementos de la galería. Al abrir, la composición del usuario conservó 1:1 y la capa del iPhone mantuvo el ajuste Contener a 1×.
+
+**Revisión de Google AI Studio.** Gemini leyó el cambio hasta `8b840fc`. Aceptó la corrección del selector y los cambios de giro con señal válida como correcciones parciales. Señaló las preferencias ópticas de Legacy que aún se aplican a la cámara principal de Studio, el estado provisional antes de resolver IndexedDB, las etiquetas de filtro/efecto en la galería y el alcance de restablecer preferencias. La lectura de App.tsx confirma que el render de la cámara principal recibe giro de respaldo, espejo, encuadre y zoom globales. Pan es estado de sesión. Si se gira una cámara sin dimensiones válidas, tampoco se guarda la orientación de referencia. El dictamen de CP-P03-D queda abierto.
+
+**Orden tras la validación de esta versión.**
+
+1. Aislar los ajustes ópticos de la cámara principal de las preferencias Legacy y cubrir con una prueba de imagen asimétrica la reapertura con zoom previo y el giro solicitado antes del primer cuadro. Conservar la edición explícita de óptica y los proyectos existentes.
+2. Medir la composición, segmentación y escritura del video con dos fuentes animadas y una ventana sintética a cadencia conocida. Comparar marcas temporales de fuente, compositor y archivo, con y sin segmentación, antes de optimizar o certificar 30 fps.
+3. Revisar el estado de carga inicial, el restablecimiento de preferencias y qué etiquetas de filtro tiene sentido guardar para una grabación multicapa. La validación física del giro y de captura simultánea con iPhone, FaceTime y ventana se pospuso por decisión de Javier. Mantener el candidato separado de dev hasta la aceptación.
+
+**Comprobación opcional en la instalación.** En Estudio → Óptica → Cámara física, elegir 9:16 en una composición de prueba, cerrar normalmente y reabrir. Se espera que el inspector y el visor recuperen el mismo formato. Al abrir la escena habitual, comprobar su formato guardado y el contador de Galería. Esta comprobación de persistencia puede hacerse sin iniciar una toma física.
