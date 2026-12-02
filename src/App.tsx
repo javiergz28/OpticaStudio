@@ -196,10 +196,10 @@ export default function App() {
   const [sensorSize, setSensorSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
 
   // Resolution & Geometry (default to horizontal 16:9 edge-to-edge fill at maximum quality)
-  const [resolutionPreset, setResolutionPreset] = useState<ResolutionPresetId>(
+  const [preferredResolution, setResolutionPreset] = useState<ResolutionPresetId>(
     initialPrefs.resolutionPreset || 'max'
   );
-  const [aspectRatio, setAspectRatio] = useState<AspectRatioId>(
+  const [preferredAspect, setAspectRatio] = useState<AspectRatioId>(
     initialPrefs.aspectRatio || '16:9'
   );
   const [fitMode, setFitMode] = useState<FrameFitMode>(initialPrefs.fitMode || 'cover');
@@ -379,8 +379,8 @@ export default function App() {
   }, []);
 
   const studioEngine = useStudioEngine({
-    resolutionPreset,
-    aspectRatio,
+    resolutionPreset: preferredResolution,
+    aspectRatio: preferredAspect,
     fps: 30,
     initialMode: initialEngineMode,
     persistModePreference: true,
@@ -397,6 +397,10 @@ export default function App() {
       showToast(reason);
     },
   });
+
+  const studioActive = studioEngine.engineMode === 'studio';
+  const resolutionPreset = studioActive ? studioEngine.recordingProfile.resolutionPreset : preferredResolution;
+  const aspectRatio = studioActive ? studioEngine.recordingProfile.aspectRatio : preferredAspect;
 
   const engineModeRef = useRef<EngineMode>(studioEngine.engineMode);
   engineModeRef.current = studioEngine.engineMode;
@@ -920,8 +924,8 @@ export default function App() {
   useEffect(() => {
     try {
       const payload: PersistedStudioPrefs = {
-        resolutionPreset,
-        aspectRatio,
+        resolutionPreset: preferredResolution,
+        aspectRatio: preferredAspect,
         fitMode,
         rotation,
         mirror,
@@ -964,8 +968,8 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [
-    resolutionPreset,
-    aspectRatio,
+    preferredResolution,
+    preferredAspect,
     fitMode,
     rotation,
     mirror,
@@ -1001,6 +1005,9 @@ export default function App() {
     clearBackgroundCalibration();
     setResolutionPreset('max');
     setAspectRatio('16:9');
+    if (engineModeRef.current === 'studio') {
+      studioEngineRef.current.setResolutionProfile('max', '16:9');
+    }
     setFitMode('cover');
     setRotation(0);
     setMirror(true);
@@ -1302,7 +1309,6 @@ export default function App() {
           if (onlyLayer?.sourceId === target.id && !onlyLayer.locked) {
             const profile = engine.setResolutionProfile(resolutionPreset, '9:16');
             if (profile.ok) {
-              setAspectRatio('9:16');
               const output = engine.getProgramCanvas();
               const { transform } = computeLayerAspectTransform(onlyLayer.transform, {
                 scene,
@@ -2292,7 +2298,7 @@ export default function App() {
           setupAudioAnalyser(restored);
         }
       } else {
-        await startCameraStream(selectedVideoId, selectedAudioId, resolutionPreset, aspectRatio);
+        await startCameraStream(selectedVideoId, selectedAudioId, preferredResolution, preferredAspect);
       }
 
       showToast('Legacy Engine (Estable) restaurado');
@@ -2303,8 +2309,8 @@ export default function App() {
       dualCam.enabled,
       selectedVideoId,
       selectedAudioId,
-      resolutionPreset,
-      aspectRatio,
+      preferredResolution,
+      preferredAspect,
       setupAudioAnalyser,
       startCameraStream,
       refreshDevices,
@@ -3607,10 +3613,10 @@ export default function App() {
                 showToast('No se permite cambiar la resolución durante la grabación');
                 return;
               }
-              setResolutionPreset(r);
               if (studioEngine.engineMode === 'studio') {
                 studioEngine.setResolutionProfile(r, aspectRatio);
               } else {
+                setResolutionPreset(r);
                 void startCameraStream(selectedVideoId, selectedAudioId, r, aspectRatio);
               }
             }}
@@ -3620,11 +3626,13 @@ export default function App() {
                 showToast('No se permite cambiar la proporción durante la grabación');
                 return;
               }
-              setAspectRatio(ar);
               if (studioEngine.engineMode === 'studio') {
                 studioEngine.setResolutionProfile(resolutionPreset, ar);
-              } else if (cameraStatus === 'live') {
-                void startCameraStream(selectedVideoId, selectedAudioId, resolutionPreset, ar);
+              } else {
+                setAspectRatio(ar);
+                if (cameraStatus === 'live') {
+                  void startCameraStream(selectedVideoId, selectedAudioId, resolutionPreset, ar);
+                }
               }
             }}
             fitMode={fitMode}

@@ -59,6 +59,7 @@ export interface StudioEngineUiSnapshot {
   scenes: StudioScene[];
   projectSources: StudioSource[];
   sources: StudioDiagnosticsSnapshot['sources'];
+  recordingProfile: StudioProject['recordingProfile'];
   outputWidth: number;
   outputHeight: number;
   activeTransitionType: 'cut' | 'fade' | null;
@@ -77,6 +78,7 @@ export interface UseStudioEngineResult {
   scenes: StudioScene[];
   projectSources: StudioSource[];
   sources: StudioDiagnosticsSnapshot['sources'];
+  recordingProfile: StudioProject['recordingProfile'];
   outputWidth: number;
   outputHeight: number;
   hasLiveDisplaySource: boolean;
@@ -252,6 +254,7 @@ function buildUiSnapshot(coord: StudioCoordinator): StudioEngineUiSnapshot {
     scenes: project.scenes,
     projectSources: project.sources,
     sources: diag.sources,
+    recordingProfile: project.recordingProfile,
     outputWidth: dims.width,
     outputHeight: dims.height,
     activeTransitionType: diag.activeTransition?.type ?? null,
@@ -301,6 +304,7 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
       scenes: fallbackProject.scenes,
       projectSources: fallbackProject.sources,
       sources: [],
+      recordingProfile: fallbackProject.recordingProfile,
       outputWidth: 1920,
       outputHeight: 1080,
       activeTransitionType: null,
@@ -368,13 +372,6 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
       }
     };
   }, [ensureCoordinator]);
-
-  // Sincronización segura de resolución cuando cambia fuera de grabación activa
-  useEffect(() => {
-    const coord = coordinatorRef.current;
-    if (!coord || coord.isDisposed() || !coord.isMounted()) return;
-    coord.setResolutionProfile(resolutionPreset, aspectRatio, fps);
-  }, [resolutionPreset, aspectRatio, fps]);
 
   const getProgramCanvas = useCallback((): HTMLCanvasElement | null => {
     const coord = coordinatorRef.current;
@@ -884,6 +881,7 @@ export function useStudioEngine(options: UseStudioEngineOptions): UseStudioEngin
     scenes: uiState.scenes,
     projectSources: uiState.projectSources,
     sources: uiState.sources,
+    recordingProfile: uiState.recordingProfile,
     outputWidth: uiState.outputWidth,
     outputHeight: uiState.outputHeight,
     hasLiveDisplaySource: uiState.hasLiveDisplaySource,
